@@ -1,0 +1,539 @@
+# opencode-mcp v0.4.0 선언형 모델·구독·다변화 확률 라우팅 정책 파일
+#
+# Artificial Analysis(https://artificialanalysis.ai/)의 업무 종류별 벤치마크(task_scores)와
+# AA-PersonalityBench 성격·소통 지표(personality_scores)를 결합해 역할(role)·성격(style)·프롬프트별로
+# 서로 다른 최적 모델을 선택합니다.
+#
+# 요청마다 파일 변경(st_ino, st_mtime_ns, st_size)을 감지해 무중단 핫 리로드되며,
+# 문법/스키마 오류가 있어도 직전 정상 설정(Last-Known-Good)을 유지하고 opencode_health에 경고를 표시합니다.
+#
+# 보안: 워크스페이스 에이전트의 임의 변조를 막기 위해 반드시 ~/.config/opencode-mcp/routing_policy.toml (0600)에서 로드됩니다.
+
+version = 2
+
+[defaults]
+role = "coding"
+style = "auto"
+zdr_only = false
+quota_unknown_mode = "degrade"   # degrade | block | ignore
+degrade_penalty = 60
+tag_bonus = 10
+diversity_bonus = 120
+auto_infer_from_prompt = true
+active_model_penalty = 35
+use_aa_cache = true
+selection_strategy = "proportional"       # proportional(점수 비례 확률) | deterministic(최고점 고정)
+score_exponent = 1.0                    # 1.0 = 점수 비례 선형 확률
+min_multi_agent_lightweight_ratio = 0.50 # 동시/그룹 다중 에이전트 시 최소 50% 경량 모델 강제
+dedupe_same_model = true                # 동일 모델 ID 중복(프로바이더 클론) 상위 1개만 후보 유지
+
+[lifecycle]
+rpc_handover_seconds = 160       # Antigravity 180s MCP RPC 제한 전에 비동기로 부드럽게 전환 (에러 아님)
+stall_warn_seconds = 300         # 5분 무활동 시 telemetry stalled=true 경고 (종료는 하지 않음)
+inactivity_timeout_seconds = 1200 # 20분 연속 무활동 + 서버 세션 무변화 시 진짜 행으로 간주해 자동 종료
+default_wall_timeout_seconds = 1800 # 기본 전체 작업 상한(30분)
+max_wall_timeout_seconds = 7200  # 최대 허용 상한(2시간)
+max_background_workers = 4
+max_active_processes = 6
+done_retention_seconds = 86400   # 완료 워커 기록 24시간 보관 후 GC
+failed_retention_seconds = 259200 # 실패/타임아웃 워커 기록 72시간 보관 후 GC
+
+[security]
+allow_reserved_inspect = false
+protected_paths = [
+  "~/.config/opencode-mcp",
+  "~/.gemini/config",
+  "~/.ssh",
+  "~/.gnupg",
+]
+
+# ---------------------------------------------------------------------------
+# 구독(프로바이더) 설정 — 구독 추가·해지·한도 변동 시 이 섹션만 수정하세요.
+# ---------------------------------------------------------------------------
+
+[providers."alibaba-token-plan"]
+enabled = true
+billing_mode = "flat"            # flat(정액) | shared_quota(소액 공유한도) | payg(종량제)
+priority = 12
+max_concurrency = 6
+default_zdr = true
+allow_unlisted_models = true
+allow_models = ["*"]
+deny_models = ["kimi-k2.6", "kimi-k2.7-code", "glm-5.1"] # Personal Edition 미지원/오류 모델 차단
+discount_windows = [
+  { tz = "Asia/Seoul", start = "23:00", end = "09:00", bonus = 60, models = ["qwen3.8-max", "qwen3.8-flash"] },
+  { tz = "Asia/Seoul", start = "23:00", end = "09:00", bonus = 50, models = ["deepseek-v4.1-flash*", "deepseek-v4-pro-0813"] },
+]
+
+[providers."opencode-go"]
+enabled = true
+billing_mode = "shared_quota"
+priority = 4
+max_concurrency = 3
+default_zdr = false
+allow_unlisted_models = false
+quota_source = "opencode_go"     # opencode api GET /api/experimental/usage/limits 연동
+allow_models = [
+  "hy4-flash",
+  "claude-haiku-5-5",
+  "gpt-6-luna",
+  "glm-5.3-flash",
+  "minimax-m3.1-flash",
+  "qwen3.8-flash",
+  "mimo-v2.6-flash",
+]
+deny_models = [
+  "glm-5.4",
+  "minimax-m4",
+  "kimi-k3.1-pro",
+  "grok-4.7",
+  "hy4",
+  "step-5",
+]
+
+[providers.deepseek]
+enabled = true
+billing_mode = "payg"            # 종량제: allow_payg=true 없이는 자동·명시 호출 모두 확인 요청 게이트 작동
+priority = -200
+max_concurrency = 2
+default_zdr = false
+allow_unlisted_models = true
+allow_models = ["*"]
+deny_models = []
+
+# ---------------------------------------------------------------------------
+# 역할(Role)별 다변화 가중치 — Artificial Analysis 업무 + 성격 기준
+# ---------------------------------------------------------------------------
+
+[roles.coding]
+default_agent = "build"
+prefer_tags = ["coding", "tool-use"]
+require_tags = []
+quota_penalty_weight = 1.0
+task_blend = 0.68
+personality_blend = 0.32
+task_weights = { coding = 0.55, agentic = 0.25, long_context = 0.10, speed = 0.10 }
+personality_weights = { organization = 0.40, transparency = 0.25, informativeness = 0.20, slop = -0.15 }
+
+[roles.terminal]
+default_agent = "build"
+prefer_tags = ["terminal", "tool-use", "coding"]
+require_tags = []
+quota_penalty_weight = 1.0
+task_blend = 0.65
+personality_blend = 0.35
+task_weights = { agentic = 0.75, coding = 0.15, speed = 0.10 }
+personality_weights = { conciseness = 0.55, organization = 0.25, slop = -0.20 }
+
+[roles.research]
+default_agent = "plan"
+prefer_tags = ["research", "reasoning"]
+require_tags = []
+quota_penalty_weight = 1.0
+task_blend = 0.72
+personality_blend = 0.28
+task_weights = { knowledge = 0.50, reasoning = 0.25, professional = 0.15, long_context = 0.10 }
+personality_weights = { transparency = 0.40, informativeness = 0.35, slop = -0.25 }
+
+[roles.review]
+default_agent = "plan"
+prefer_tags = ["review", "reasoning"]
+require_tags = ["review"]
+diversity = "cross_provider"
+diversity_bonus = 120
+quota_penalty_weight = 0.2
+task_blend = 0.72
+personality_blend = 0.28
+task_weights = { coding = 0.40, reasoning = 0.25, long_context = 0.20, knowledge = 0.15 }
+personality_weights = { transparency = 0.30, informativeness = 0.25, conciseness = 0.20, slop = -0.25 }
+
+[roles.planning]
+default_agent = "plan"
+prefer_tags = ["planning", "reasoning", "research"]
+require_tags = []
+quota_penalty_weight = 1.0
+task_blend = 0.72
+personality_blend = 0.28
+task_weights = { professional = 0.35, reasoning = 0.30, agentic = 0.25, long_context = 0.10 }
+personality_weights = { organization = 0.35, informativeness = 0.30, conviction = 0.20, slop = -0.15 }
+
+[roles.writing]
+default_agent = "build"
+prefer_tags = ["writing", "research"]
+require_tags = []
+quota_penalty_weight = 1.0
+task_blend = 0.55
+personality_blend = 0.45
+task_weights = { professional = 0.45, knowledge = 0.30, reasoning = 0.25 }
+personality_weights = { expressiveness = 0.40, informativeness = 0.25, warmth = 0.15, slop = -0.20 }
+
+[roles.fast]
+default_agent = "explore"
+prefer_tags = ["fast"]
+require_tags = []
+quota_penalty_weight = 1.0
+task_blend = 0.75
+personality_blend = 0.25
+task_weights = { speed = 0.70, coding = 0.15, long_context = 0.15 }
+personality_weights = { organization = 0.45, conciseness = 0.35, slop = -0.20 }
+
+[roles.multimodal]
+default_agent = "plan"
+prefer_tags = ["multimodal", "research"]
+require_tags = []
+quota_penalty_weight = 1.0
+task_blend = 0.75
+personality_blend = 0.25
+task_weights = { multimodal = 0.75, long_context = 0.15, knowledge = 0.10 }
+personality_weights = { organization = 0.65, transparency = 0.20, slop = -0.15 }
+
+[roles.reasoning]
+default_agent = "plan"
+prefer_tags = ["reasoning", "research"]
+require_tags = []
+quota_penalty_weight = 1.0
+task_blend = 0.80
+personality_blend = 0.20
+task_weights = { reasoning = 0.65, knowledge = 0.20, coding = 0.15 }
+personality_weights = { transparency = 0.35, conviction = 0.35, informativeness = 0.15, slop = -0.15 }
+
+[roles.creative]
+default_agent = "build"
+prefer_tags = ["creative", "writing"]
+require_tags = []
+quota_penalty_weight = 1.0
+task_blend = 0.45
+personality_blend = 0.55
+task_weights = { professional = 0.35, reasoning = 0.35, knowledge = 0.30 }
+personality_weights = { imagination = 0.45, expressiveness = 0.35, warmth = 0.20 }
+
+# ---------------------------------------------------------------------------
+# 성격/소통 스타일 프리셋 — opencode_run(style="...") 또는 프롬프트 자동 추론
+# ---------------------------------------------------------------------------
+
+[styles.structured]
+personality_blend = 0.60
+personality_weights = { organization = 0.55, transparency = 0.20, informativeness = 0.15, slop = -0.10 }
+
+[styles.concise]
+personality_blend = 0.70
+personality_weights = { conciseness = 0.60, slop = -0.40 }
+
+[styles.expressive]
+personality_blend = 0.55
+personality_weights = { expressiveness = 0.50, warmth = 0.20, imagination = 0.15, slop = -0.15 }
+
+[styles.critical]
+personality_blend = 0.55
+personality_weights = { conviction = 0.45, transparency = 0.35, slop = -0.20 }
+
+[styles.factual]
+personality_blend = 0.55
+personality_weights = { transparency = 0.45, informativeness = 0.35, slop = -0.20 }
+
+[styles.creative]
+personality_blend = 0.60
+personality_weights = { imagination = 0.45, expressiveness = 0.35, warmth = 0.20 }
+
+# ---------------------------------------------------------------------------
+# 개별 모델 프로필 — Artificial Analysis 실측 기반 다차원 점수 + ZDR/태그/모달리티
+# ---------------------------------------------------------------------------
+
+[models."alibaba-token-plan/glm-5.3"]
+enabled = true
+lineage = "glm"
+zdr = true
+lightweight = false
+aa_slug = "glm-5-3"
+score = 57
+modalities = ["text"]
+tags = ["coding", "agentic", "terminal", "tool-use", "reasoning", "review"]
+task_scores = { coding = 40.2, agentic = 81.8, reasoning = 47.9, knowledge = 57.6, professional = 56.8, multimodal = 28.4, speed = 55.5, long_context = 62.5 }
+personality_scores = { expressiveness = 96.2, organization = 41.1, informativeness = 64.9, transparency = 78.7, warmth = 88.7, conviction = 88.7, imagination = 92.5, slop = 38.6, conciseness = 69.8 }
+notes = "AA OpenCode 에이전트 공식 검증, SciCode·터미널 주력"
+
+[models."alibaba-token-plan/glm-5.2"]
+enabled = true
+lineage = "glm"
+zdr = true
+lightweight = false
+aa_slug = "glm-5-2"
+score = 39
+modalities = ["text"]
+tags = ["coding", "tool-use"]
+task_scores = { coding = 42.9, agentic = 13.9, reasoning = 37.5, knowledge = 59.1, professional = 25.2, multimodal = 23.8, speed = 52.5, long_context = 55.8 }
+personality_scores = { expressiveness = 48.0, organization = 52.0, informativeness = 48.0, transparency = 48.0, warmth = 45.0, conviction = 48.0, imagination = 45.0, slop = 52.0, conciseness = 55.0 }
+notes = "GLM-5.3 이전 안정판"
+
+[models."alibaba-token-plan/qwen4-max"]
+enabled = true
+lineage = "qwen"
+zdr = true
+lightweight = false
+aa_slug = "qwen4-max"
+score = 78
+modalities = ["text", "image", "video", "pdf"]
+tags = ["writing", "research", "multimodal", "review", "reasoning", "planning", "creative"]
+task_scores = { coding = 63.0, agentic = 90.9, reasoning = 82.7, knowledge = 88.2, professional = 88.3, multimodal = 83.6, speed = 54.5, long_context = 52.6 }
+personality_scores = { expressiveness = 100.0, organization = 21.1, informativeness = 95.0, transparency = 100.0, warmth = 98.7, conviction = 100.0, imagination = 100.0, slop = 27.3, conciseness = 42.2 }
+notes = "AA 종합·사실성(Omni +27.7)·서술·멀티모달 최상위"
+
+[models."alibaba-token-plan/qwen3.8-max"]
+enabled = true
+lineage = "qwen"
+zdr = true
+lightweight = false
+aa_slug = "qwen3-8-max"
+score = 59
+modalities = ["text", "image", "video", "pdf"]
+tags = ["coding", "research", "review", "multimodal"]
+task_scores = { coding = 42.5, agentic = 71.7, reasoning = 51.8, knowledge = 73.5, professional = 68.9, multimodal = 76.0, speed = 46.0, long_context = 66.4 }
+personality_scores = { expressiveness = 19.8, organization = 73.7, informativeness = 46.1, transparency = 49.9, warmth = 39.8, conviction = 29.8, imagination = 47.4, slop = 81.2, conciseness = 5.4 }
+notes = "MMMU-Pro 최상위 멀티모달·야간 60% 할인 플래그십"
+
+[models."alibaba-token-plan/qwen3.8-flash"]
+enabled = true
+lineage = "qwen"
+zdr = true
+lightweight = true
+aa_slug = "qwen3-8-flash-next"
+score = 48
+modalities = ["text", "image", "video"]
+tags = ["fast", "coding", "multimodal"]
+task_scores = { coding = 40.3, agentic = 56.6, reasoning = 38.5, knowledge = 42.5, professional = 57.3, multimodal = 54.6, speed = 54.1, long_context = 58.0 }
+personality_scores = { expressiveness = 48.0, organization = 52.0, informativeness = 48.0, transparency = 48.0, warmth = 45.0, conviction = 48.0, imagination = 45.0, slop = 52.0, conciseness = 55.0 }
+notes = "야간 60% 할인 경량 고속"
+
+[models."alibaba-token-plan/qwen3.7-max"]
+enabled = true
+lineage = "qwen"
+zdr = true
+lightweight = false
+aa_slug = "qwen3-7-max"
+score = 32
+modalities = ["text"]
+tags = ["research", "reasoning"]
+task_scores = { coding = 37.0, agentic = 2.1, reasoning = 36.4, knowledge = 28.2, professional = 19.1, multimodal = 16.8, speed = 71.6, long_context = 58.6 }
+personality_scores = { expressiveness = 48.0, organization = 52.0, informativeness = 48.0, transparency = 48.0, warmth = 45.0, conviction = 48.0, imagination = 45.0, slop = 52.0, conciseness = 55.0 }
+notes = "텍스트 추론(GPQA 92.3%)"
+
+[models."alibaba-token-plan/qwen3.7-plus"]
+enabled = true
+lineage = "qwen"
+zdr = true
+lightweight = false
+aa_slug = "qwen3-7-plus"
+score = 24
+modalities = ["text", "image"]
+tags = ["research", "multimodal"]
+task_scores = { coding = 28.5, agentic = 0.4, reasoning = 27.5, knowledge = 24.5, professional = 16.5, multimodal = 52.7, speed = 45.9, long_context = 42.6 }
+personality_scores = { expressiveness = 48.0, organization = 52.0, informativeness = 48.0, transparency = 48.0, warmth = 45.0, conviction = 48.0, imagination = 45.0, slop = 52.0, conciseness = 55.0 }
+notes = "경량 멀티모달·리서치"
+
+[models."alibaba-token-plan/qwen3.6-plus"]
+enabled = true
+lineage = "qwen"
+zdr = true
+lightweight = false
+aa_slug = "qwen3-6-plus"
+score = 29
+modalities = ["text", "image"]
+tags = ["research", "multimodal"]
+task_scores = { coding = 23.4, agentic = 27.7, reasoning = 28.1, knowledge = 23.4, professional = 23.4, multimodal = 56.0, speed = 45.6, long_context = 64.5 }
+personality_scores = { expressiveness = 48.0, organization = 52.0, informativeness = 48.0, transparency = 48.0, warmth = 45.0, conviction = 48.0, imagination = 45.0, slop = 52.0, conciseness = 55.0 }
+notes = "구버전 Plus 백업"
+
+[models."alibaba-token-plan/qwen3.6-flash"]
+enabled = true
+lineage = "qwen"
+zdr = true
+lightweight = true
+aa_slug = "qwen3-6-35b-a3b"
+score = 14
+modalities = ["text", "image"]
+tags = ["fast", "multimodal"]
+task_scores = { coding = 6.9, agentic = 0.0, reasoning = 10.4, knowledge = 7.3, professional = 4.7, multimodal = 29.3, speed = 56.4, long_context = 28.8 }
+personality_scores = { expressiveness = 48.0, organization = 52.0, informativeness = 48.0, transparency = 48.0, warmth = 45.0, conviction = 48.0, imagination = 45.0, slop = 52.0, conciseness = 55.0 }
+notes = "경량 백업"
+
+[models."alibaba-token-plan/deepseek-v4.1-flash-1017"]
+enabled = true
+lineage = "deepseek"
+zdr = true
+lightweight = true
+aa_slug = "deepseek-v4-1-flash-1017"
+score = 59
+modalities = ["text", "image"]
+tags = ["fast", "writing", "coding", "research", "tool-use", "review"]
+task_scores = { coding = 49.6, agentic = 70.0, reasoning = 44.0, knowledge = 45.5, professional = 64.0, multimodal = 63.2, speed = 83.1, long_context = 77.2 }
+personality_scores = { expressiveness = 49.9, organization = 91.2, informativeness = 72.4, transparency = 88.7, warmth = 22.3, conviction = 92.5, imagination = 27.3, slop = 48.6, conciseness = 53.4 }
+notes = "169 tok/s, 구조화(91.2)·반박(92.5)·코딩 강점, 야간 50% 할인"
+
+[models."alibaba-token-plan/deepseek-v4.1-flash"]
+enabled = true
+lineage = "deepseek"
+zdr = true
+lightweight = true
+aa_slug = "deepseek-v4-1-flash"
+score = 57
+modalities = ["text"]
+tags = ["fast", "writing", "coding"]
+task_scores = { coding = 46.2, agentic = 62.7, reasoning = 41.5, knowledge = 46.5, professional = 51.4, multimodal = 48.2, speed = 96.2, long_context = 76.7 }
+personality_scores = { expressiveness = 62.4, organization = 100.0, informativeness = 78.7, transparency = 63.7, warmth = 34.8, conviction = 95.0, imagination = 23.6, slop = 47.4, conciseness = 66.8 }
+notes = "216 tok/s 초고속·구조화(100.0) 1위, 야간 50% 할인"
+
+[models."alibaba-token-plan/deepseek-v4-pro"]
+enabled = true
+lineage = "deepseek"
+zdr = true
+lightweight = false
+aa_slug = "deepseek-v4-pro"
+score = 34
+modalities = ["text"]
+tags = ["coding", "reasoning", "review"]
+task_scores = { coding = 21.7, agentic = 38.1, reasoning = 35.5, knowledge = 22.4, professional = 32.9, multimodal = 25.9, speed = 52.8, long_context = 70.0 }
+personality_scores = { expressiveness = 48.0, organization = 52.0, informativeness = 48.0, transparency = 48.0, warmth = 45.0, conviction = 48.0, imagination = 45.0, slop = 52.0, conciseness = 55.0 }
+notes = "정액제 DeepSeek Pro 추론"
+
+[models."alibaba-token-plan/deepseek-v4-pro-0813"]
+enabled = true
+lineage = "deepseek"
+zdr = true
+lightweight = false
+aa_slug = "deepseek-v4-pro"
+score = 34
+modalities = ["text"]
+tags = ["coding", "reasoning", "review"]
+task_scores = { coding = 21.7, agentic = 38.1, reasoning = 35.5, knowledge = 22.4, professional = 32.9, multimodal = 25.9, speed = 52.8, long_context = 70.0 }
+personality_scores = { expressiveness = 48.0, organization = 52.0, informativeness = 48.0, transparency = 48.0, warmth = 45.0, conviction = 48.0, imagination = 45.0, slop = 52.0, conciseness = 55.0 }
+notes = "야간 50% 할인 대상 Pro"
+
+[models."alibaba-token-plan/deepseek-v4-flash-0731"]
+enabled = true
+lineage = "deepseek"
+zdr = true
+lightweight = true
+aa_slug = "deepseek-v4-flash"
+score = 46
+modalities = ["text"]
+tags = ["fast"]
+task_scores = { coding = 45.8, agentic = 34.8, reasoning = 45.9, knowledge = 39.2, professional = 40.0, multimodal = 26.7, speed = 72.0, long_context = 68.1 }
+personality_scores = { expressiveness = 48.0, organization = 52.0, informativeness = 48.0, transparency = 48.0, warmth = 45.0, conviction = 48.0, imagination = 45.0, slop = 52.0, conciseness = 55.0 }
+notes = "구형 경량 고속 백업"
+
+[models."opencode-go/gpt-6-luna"]
+enabled = true
+lineage = "gpt"
+zdr = false
+lightweight = true
+aa_slug = "gpt-6-luna"
+score = 44
+modalities = ["text", "image", "pdf"]
+tags = ["review", "reasoning", "writing", "research"]
+task_scores = { coding = 38.8, agentic = 37.2, reasoning = 48.7, knowledge = 34.7, professional = 45.8, multimodal = 65.7, speed = 56.2, long_context = 77.8 }
+personality_scores = { expressiveness = 33.6, organization = 39.8, informativeness = 28.6, transparency = 61.2, warmth = 41.1, conviction = 42.4, imagination = 18.5, slop = 16.0, conciseness = 92.6 }
+notes = "Slop 최저(16.0)·최단 간결형(270단어), Not ZDR"
+
+[models."opencode-go/claude-haiku-5-5"]
+enabled = true
+lineage = "claude"
+zdr = false
+lightweight = true
+aa_slug = "claude-haiku-5-5"
+score = 65
+modalities = ["text", "image", "pdf"]
+tags = ["review", "fast", "coding", "reasoning"]
+task_scores = { coding = 69.3, agentic = 54.8, reasoning = 63.6, knowledge = 70.4, professional = 59.7, multimodal = 62.9, speed = 72.2, long_context = 85.5 }
+personality_scores = { expressiveness = 74.9, organization = 52.4, informativeness = 77.4, transparency = 76.2, warmth = 68.7, conviction = 59.9, imagination = 63.7, slop = 22.3, conciseness = 67.0 }
+notes = "FrontierCode 2.0 최상위·교차 검증 주력, Not ZDR"
+
+[models."opencode-go/glm-5.3-flash"]
+enabled = true
+lineage = "glm"
+zdr = true
+lightweight = true
+aa_slug = "glm-5-3-flash"
+score = 47
+modalities = ["text"]
+tags = ["fast", "coding", "review"]
+task_scores = { coding = 23.4, agentic = 63.6, reasoning = 38.7, knowledge = 56.3, professional = 52.1, multimodal = 41.3, speed = 46.3, long_context = 57.5 }
+personality_scores = { expressiveness = 92.5, organization = 51.1, informativeness = 66.2, transparency = 71.2, warmth = 85.0, conviction = 81.2, imagination = 82.5, slop = 41.1, conciseness = 73.3 }
+notes = "ZDR 경량 에이전트"
+
+[models."opencode-go/minimax-m3.1-flash"]
+enabled = true
+lineage = "minimax"
+zdr = true
+lightweight = true
+aa_slug = "minimax-m3-1-flash"
+score = 49
+modalities = ["text", "image"]
+tags = ["fast", "coding"]
+task_scores = { coding = 27.7, agentic = 63.9, reasoning = 48.5, knowledge = 28.2, professional = 59.3, multimodal = 62.4, speed = 67.6, long_context = 62.0 }
+personality_scores = { expressiveness = 23.6, organization = 81.2, informativeness = 47.4, transparency = 28.6, warmth = 9.8, conviction = 52.4, imagination = 9.8, slop = 36.1, conciseness = 61.2 }
+notes = "구조화(81.2)·전략 실행 경량 ZDR"
+
+[models."opencode-go/hy4-flash"]
+enabled = true
+lineage = "hy"
+zdr = true
+lightweight = true
+aa_slug = "tencent-hy4-flash"
+score = 38
+modalities = ["text", "image"]
+tags = ["fast"]
+task_scores = { coding = 24.9, agentic = 45.5, reasoning = 34.1, knowledge = 13.0, professional = 38.3, multimodal = 48.1, speed = 71.1, long_context = 40.9 }
+personality_scores = { expressiveness = 48.0, organization = 52.0, informativeness = 48.0, transparency = 48.0, warmth = 45.0, conviction = 48.0, imagination = 45.0, slop = 52.0, conciseness = 55.0 }
+notes = "초저가 ZDR 고속"
+
+[models."opencode-go/qwen3.8-flash"]
+enabled = true
+lineage = "qwen"
+zdr = true
+lightweight = true
+aa_slug = "qwen3-8-flash-next"
+score = 48
+modalities = ["text", "image", "video"]
+tags = ["fast", "multimodal"]
+task_scores = { coding = 40.3, agentic = 56.6, reasoning = 38.5, knowledge = 42.5, professional = 57.3, multimodal = 54.6, speed = 54.1, long_context = 58.0 }
+personality_scores = { expressiveness = 48.0, organization = 52.0, informativeness = 48.0, transparency = 48.0, warmth = 45.0, conviction = 48.0, imagination = 45.0, slop = 52.0, conciseness = 55.0 }
+notes = "OpenCode Go 폴백용 qwen3.8-flash"
+
+[models."opencode-go/mimo-v2.6-flash"]
+enabled = true
+lineage = "mimo"
+zdr = true
+lightweight = true
+aa_slug = "mimo-v2-6-flash"
+score = 40
+modalities = ["text", "image", "audio", "video"]
+tags = ["fast", "multimodal"]
+task_scores = { coding = 28.1, agentic = 58.0, reasoning = 31.5, knowledge = 37.1, professional = 50.6, multimodal = 31.5, speed = 37.2, long_context = 47.7 }
+personality_scores = { expressiveness = 16.0, organization = 34.8, informativeness = 31.1, transparency = 21.1, warmth = 37.3, conviction = 9.8, imagination = 61.2, slop = 69.9, conciseness = 77.1 }
+notes = "유일한 audio/video 멀티모달 지원 ZDR"
+
+[models."deepseek/deepseek-v4-pro"]
+enabled = true
+lineage = "deepseek"
+zdr = false
+lightweight = false
+aa_slug = "deepseek-v4-pro"
+score = 34
+modalities = ["text"]
+tags = ["coding", "reasoning", "review"]
+task_scores = { coding = 21.7, agentic = 38.1, reasoning = 35.5, knowledge = 22.4, professional = 32.9, multimodal = 25.9, speed = 52.8, long_context = 70.0 }
+personality_scores = { expressiveness = 48.0, organization = 52.0, informativeness = 48.0, transparency = 48.0, warmth = 45.0, conviction = 48.0, imagination = 45.0, slop = 52.0, conciseness = 55.0 }
+notes = "종량제 (PAYG) 최후 수단"
+
+[models."deepseek/deepseek-flash"]
+enabled = true
+lineage = "deepseek"
+zdr = false
+lightweight = true
+aa_slug = "deepseek-v4-flash"
+score = 46
+modalities = ["text"]
+tags = ["fast", "writing"]
+task_scores = { coding = 45.8, agentic = 34.8, reasoning = 45.9, knowledge = 39.2, professional = 40.0, multimodal = 26.7, speed = 72.0, long_context = 68.1 }
+personality_scores = { expressiveness = 48.0, organization = 52.0, informativeness = 48.0, transparency = 48.0, warmth = 45.0, conviction = 48.0, imagination = 45.0, slop = 52.0, conciseness = 55.0 }
+notes = "종량제 (PAYG) 경량"
