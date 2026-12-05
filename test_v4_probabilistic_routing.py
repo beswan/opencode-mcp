@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for v0.4.0 score-proportional probabilistic routing, >=50% lightweight
+"""Tests for score-proportional probabilistic routing (explicit & conditional diversity), >=50% lightweight
 enforcement across multi-agent cohorts (grouped & concurrent ungrouped), and dedupe."""
 
 from __future__ import annotations
@@ -180,7 +180,7 @@ class ProbabilisticRoutingTests(unittest.TestCase):
         rng = random.Random(7)
         counts = collections.Counter()
         for _ in range(120):
-            sel = self.router.select(role="research", rng=rng, now_utc=self.day_utc)
+            sel = self.router.select(role="research", diversify=True, rng=rng, now_utc=self.day_utc)
             counts[sel["base_model"]] += 1
         self.assertGreaterEqual(len(counts), 4)
         self.assertEqual(counts.most_common(1)[0][0], "alibaba-token-plan/qwen4-max")
@@ -193,6 +193,7 @@ class ProbabilisticRoutingTests(unittest.TestCase):
                 for idx in range(team_size):
                     sel = self.router.select(
                         role="research",
+                        diversify=True,
                         rng=rng,
                         cohort_total_before=idx,
                         cohort_lightweight_before=light_cnt,
@@ -218,6 +219,7 @@ class ProbabilisticRoutingTests(unittest.TestCase):
         s2 = self.router.select(
             requested_model="auto",
             role="research",
+            diversify=True,
             rng=rng,
             cohort_total_before=1,
             cohort_lightweight_before=0,
@@ -233,13 +235,13 @@ class ProbabilisticRoutingTests(unittest.TestCase):
     def test_dedupe_cross_provider_clone_and_cooldown_fallback(self) -> None:
         # Both alibaba-token-plan/qwen3.8-flash and opencode-go/qwen3.8-flash are in catalog;
         # dedupe_same_model=true keeps only the higher-scoring alibaba entry.
-        sel1 = self.router.select(role="coding", now_utc=self.day_utc, deterministic=True)
+        sel1 = self.router.select(role="coding", diversify=True, rng=random.Random(1), now_utc=self.day_utc)
         self.assertIn("alibaba-token-plan/qwen3.8-flash", sel1["candidate_probabilities"])
         self.assertNotIn("opencode-go/qwen3.8-flash", sel1["candidate_probabilities"])
 
         # Put alibaba-token-plan into cooldown -> opencode-go/qwen3.8-flash becomes eligible
         self.cooldowns.mark_provider("alibaba-token-plan", "RATE_LIMITED", 300)
-        sel2 = self.router.select(role="coding", now_utc=self.day_utc, deterministic=True)
+        sel2 = self.router.select(role="coding", diversify=True, rng=random.Random(1), now_utc=self.day_utc)
         self.assertIn("opencode-go/qwen3.8-flash", sel2["candidate_probabilities"])
 
 
@@ -313,6 +315,7 @@ class ConcurrentCohortEnforcementTests(unittest.TestCase):
                     {
                         "prompt": f"Research parallel angle {idx}",
                         "role": "research",
+                        "diversify": True,
                         "directory": self.work_dir,
                     },
                     server.InFlightRequest(idx),

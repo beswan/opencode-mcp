@@ -1,8 +1,9 @@
-"""Declarative model & subscription policy engine for opencode-mcp v0.4.0.
+"""Declarative model & subscription policy engine for opencode-mcp v0.5.0.
 
 Separates invariant selection principles (code) from human-editable subscription,
-model capability, Artificial Analysis task/personality benchmarks, probabilistic
-sampling, billing, and lifecycle conditions (routing_policy.toml + aa_benchmarks.json).
+model capability, Artificial Analysis task/personality benchmarks, manager-discretion
+scorecards, conditional diversity sampling, billing, and lifecycle conditions
+(routing_policy.toml + aa_benchmarks.json).
 """
 
 from __future__ import annotations
@@ -34,10 +35,31 @@ VALID_AGENTS = ("build", "plan", "explore", "general")
 VALID_EFFORTS = ("auto", "none", "low", "medium", "high", "xhigh", "max")
 VALID_STYLES = ("auto", "structured", "concise", "expressive", "critical", "factual", "creative")
 VALID_MODALITIES = ("text", "image", "pdf", "video", "audio")
-VALID_SELECTION_STRATEGIES = ("proportional", "deterministic")
+VALID_SELECTION_STRATEGIES = ("conditional", "proportional", "deterministic")
 
 _LIGHTWEIGHT_RE = re.compile(
     r"(?:^|[-_.])(flash|mini|nano|lite|haiku|small|luna|air|tiny)(?:$|[-_.0-9])",
+    re.IGNORECASE,
+)
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")
+_DIVERSITY_INTENT_RE = re.compile(
+    r"\b("
+    r"brainstorm\w*|"
+    r"compare\s+(?:approaches|options|alternatives|solutions|architectures|models|designs)|"
+    r"pros\s+and\s+cons|trade[- ]?offs?|"
+    r"multiple\s+(?:perspectives|angles|viewpoints|approaches|options)|"
+    r"divergent|second\s+opinion|devil'?s\s+advocate|"
+    r"debate|consensus|ensemble|best[- ]of[- ]?\d+|"
+    r"red[- ]team|cross[- ]?check|blind\s+(?:review|eval(?:uation)?)"
+    r")\b|"
+    r"다양한\s*(?:관점|시각|방식|해법|아이디어|대안)|"
+    r"여러\s*(?:관점|시각|시도|대안|의견)|"
+    r"브레인스토밍|장단점\s*비교|대안\s*비교|찬반|토론|합의|앙상블|레드팀|교차\s*검증|다각도|"
+    r"블라인드\s*(?:리뷰|평가)|비판적\s*검토",
+    re.IGNORECASE,
+)
+_ENSEMBLE_GROUP_RE = re.compile(
+    r"(?:^|[-_.])(review|debate|council|consensus|brainstorm|diverse|eval|cmp|blind)(?:$|[-_.])",
     re.IGNORECASE,
 )
 _SYS_RNG = random.SystemRandom()
@@ -158,6 +180,7 @@ class RolePolicy:
     personality_weights: dict[str, float] = field(default_factory=dict)
     task_blend: float = 0.70
     personality_blend: float = 0.30
+    diversify_by_default: bool = False
 
 
 @dataclass(frozen=True)
@@ -220,10 +243,13 @@ class DefaultsPolicy:
     auto_infer_from_prompt: bool = True
     active_model_penalty: int = 35
     use_aa_cache: bool = True
-    selection_strategy: str = "proportional"
+    selection_strategy: str = "conditional"
     score_exponent: float = 1.0
     min_multi_agent_lightweight_ratio: float = 0.50
     dedupe_same_model: bool = True
+    diversity_min_score_ratio: float = 0.0
+    ignore_remaining_quota: bool = False
+    prefer_aa_cache: bool = False
 
 
 @dataclass(frozen=True)
@@ -399,7 +425,7 @@ def parse_and_validate_policy(raw: dict[str, Any]) -> RoutingPolicyConfig:
     default_style = str(d_raw.get("style", "auto")).strip().lower() or "auto"
     default_infer = version >= 2
     default_aa = version >= 2
-    default_strategy = "proportional" if version >= 2 else "deterministic"
+    default_strategy = "conditional" if version >= 2 else "deterministic"
     selection_strategy = str(d_raw.get("selection_strategy", default_strategy)).strip().lower()
     if selection_strategy not in VALID_SELECTION_STRATEGIES:
         raise ValueError(f"defaults.selection_strategy invalid: {selection_strategy!r}")
@@ -433,6 +459,20 @@ def parse_and_validate_policy(raw: dict[str, Any]) -> RoutingPolicyConfig:
         dedupe_same_model=_as_bool(
             d_raw.get("dedupe_same_model", version >= 2),
             "defaults.dedupe_same_model",
+        ),
+        diversity_min_score_ratio=_as_float(
+            d_raw.get("diversity_min_score_ratio", 0.0),
+            "defaults.diversity_min_score_ratio",
+            0.0,
+            0.99,
+        ),
+        ignore_remaining_quota=_as_bool(
+            d_raw.get("ignore_remaining_quota", False),
+            "defaults.ignore_remaining_quota",
+        ),
+        prefer_aa_cache=_as_bool(
+            d_raw.get("prefer_aa_cache", False),
+            "defaults.prefer_aa_cache",
         ),
     )
 
@@ -545,6 +585,12 @@ def parse_and_validate_policy(raw: dict[str, Any]) -> RoutingPolicyConfig:
             else:
                 t_blend, p_blend = 0.70, 0.30
 
+        div_default_raw = rval.get("diversify_by_default")
+        div_by_default = (
+            _as_bool(div_default_raw, f"roles.{rname}.diversify_by_default")
+            if div_default_raw is not None
+            else (selection_strategy == "conditional" and rname in ("review", "creative"))
+        )
         roles[rname] = RolePolicy(
             role_name=rname,
             default_agent=def_agent,
@@ -565,6 +611,7 @@ def parse_and_validate_policy(raw: dict[str, Any]) -> RoutingPolicyConfig:
             ),
             task_blend=float(t_blend),
             personality_blend=float(p_blend),
+            diversify_by_default=div_by_default,
         )
 
     if defaults.role not in roles and roles:
@@ -1373,7 +1420,7 @@ _STYLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "critical",
         re.compile(
-            r"\b(critical|skeptical|devil.?s advocate|flaws|risks|edge cases|challenge|push back|honest)\b|비판적|단점|리스크|반론|허점|냉정하게|날카롭게",
+            r"\b(critical|skeptical|devil.?s advocate|flaws|risks|edge cases|challenge|push back|honest)\b|비판적|(?<!장)단점|리스크|반론|허점|냉정하게|날카롭게",
             re.IGNORECASE,
         ),
     ),
@@ -1401,6 +1448,27 @@ _STYLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+def strip_code_blocks(text: str) -> str:
+    """Replace Markdown fenced code blocks with spaces so embedded snippets don't skew routing intent."""
+    if not text:
+        return ""
+    return _FENCED_CODE_RE.sub(" ", text)
+
+
+def detect_diversity_intent(prompt: str, group: str | None = None) -> str | None:
+    """Detect whether a prompt or worker group explicitly benefits from multi-model output diversity."""
+    cleaned = strip_code_blocks(prompt)
+    if cleaned:
+        m = _DIVERSITY_INTENT_RE.search(cleaned)
+        if m:
+            return m.group(0).strip().lower()[:40]
+    if group:
+        mg = _ENSEMBLE_GROUP_RE.search(group.strip())
+        if mg:
+            return f"group:{mg.group(1).lower()}"
+    return None
+
+
 def infer_role_and_style(
     prompt: str,
     req_modalities: set[str],
@@ -1409,28 +1477,29 @@ def infer_role_and_style(
     available_styles: Any,
 ) -> tuple[str | None, str | None]:
     """Deterministically infer best role and communication style from prompt and attachment signals."""
+    cleaned_prompt = strip_code_blocks(prompt)
     inferred_role: str | None = None
     if len(req_modalities) > 1 and "multimodal" in available_roles:
         inferred_role = "multimodal"
     elif agent_explicit == "explore" and "fast" in available_roles:
         inferred_role = "fast"
-    elif prompt:
+    elif cleaned_prompt:
         best_hits = 0
         for rname, pat in _ROLE_PATTERNS:
             if rname not in available_roles:
                 continue
-            hits = len(pat.findall(prompt))
+            hits = len(pat.findall(cleaned_prompt))
             if hits > best_hits:
                 best_hits = hits
                 inferred_role = rname
 
     inferred_style: str | None = None
-    if prompt:
+    if cleaned_prompt:
         best_shits = 0
         for sname, pat in _STYLE_PATTERNS:
             if sname not in available_styles:
                 continue
-            hits = len(pat.findall(prompt))
+            hits = len(pat.findall(cleaned_prompt))
             if hits > best_shits:
                 best_shits = hits
                 inferred_style = sname
@@ -1502,17 +1571,27 @@ class PolicyRouter:
             return {}, {}, (prof.score if prof else 50)
         aa_task = dict(aa_entry.get("task_scores") or {}) if aa_entry else {}
         aa_pers = dict(aa_entry.get("personality_scores") or {}) if aa_entry else {}
-        eff_task = {**aa_task, **(prof.task_scores if prof else {})}
-        eff_pers = {**aa_pers, **(prof.personality_scores if prof else {})}
-        base_score = (
-            prof.score
-            if prof
-            else (
-                int(round(float(aa_entry["score"])))
-                if aa_entry and isinstance(aa_entry.get("score"), (int, float))
-                else 50
+        if policy.defaults.prefer_aa_cache and aa_entry:
+            eff_task = {**(prof.task_scores if prof else {}), **aa_task}
+            eff_pers = {**(prof.personality_scores if prof else {}), **aa_pers}
+            aa_raw = aa_entry.get("score")
+            base_score = (
+                int(round(float(aa_raw)))
+                if isinstance(aa_raw, (int, float))
+                else (prof.score if prof else 50)
             )
-        )
+        else:
+            eff_task = {**aa_task, **(prof.task_scores if prof else {})}
+            eff_pers = {**aa_pers, **(prof.personality_scores if prof else {})}
+            base_score = (
+                prof.score
+                if prof
+                else (
+                    int(round(float(aa_entry["score"])))
+                    if aa_entry and isinstance(aa_entry.get("score"), (int, float))
+                    else 50
+                )
+            )
         return eff_task, eff_pers, base_score
 
     @staticmethod
@@ -1658,14 +1737,15 @@ class PolicyRouter:
             if go_usage is not None:
                 if go_usage.limited:
                     return None, "QUOTA_LIMITED"
-                if go_usage.available and go_usage.pressure_ratio is not None:
-                    quota_penalty = _piecewise_quota_penalty(go_usage.pressure_ratio)
-                else:
-                    mode = policy.defaults.quota_unknown_mode
-                    if mode == "block":
-                        return None, "QUOTA_UNKNOWN_BLOCKED"
-                    if mode == "degrade":
-                        quota_penalty = policy.defaults.degrade_penalty
+                if not policy.defaults.ignore_remaining_quota:
+                    if go_usage.available and go_usage.pressure_ratio is not None:
+                        quota_penalty = _piecewise_quota_penalty(go_usage.pressure_ratio)
+                    else:
+                        mode = policy.defaults.quota_unknown_mode
+                        if mode == "block":
+                            return None, "QUOTA_UNKNOWN_BLOCKED"
+                        if mode == "degrade":
+                            quota_penalty = policy.defaults.degrade_penalty
 
         # Multi-criteria deterministic scoring
         eff_task, eff_pers, base_score = self._merged_scores(prof, aa_entry, policy)
@@ -1746,6 +1826,40 @@ class PolicyRouter:
                 out.add(tok)
         return out
 
+    @staticmethod
+    def resolve_diversity_decision(
+        *,
+        policy: RoutingPolicyConfig,
+        role_pol: RolePolicy | None,
+        role_clean: str,
+        style_clean: str,
+        prompt: str,
+        group: str | None,
+        deterministic: bool,
+        diversify: bool | None,
+    ) -> tuple[bool, str]:
+        """Decide whether automatic selection should sample probabilistically or pick top-1 deterministically."""
+        if deterministic:
+            return False, "caller_deterministic"
+        if diversify is True:
+            return True, "explicit_diversify"
+        if diversify is False:
+            return False, "explicit_disabled"
+        strategy = policy.defaults.selection_strategy
+        if strategy == "deterministic":
+            return False, "policy_deterministic"
+        if strategy == "proportional":
+            return True, "policy_proportional"
+        # selection_strategy == "conditional": diversify only when divergent/verification output is needed
+        if role_pol and role_pol.diversify_by_default:
+            return True, f"role:{role_clean}"
+        if style_clean in ("critical", "creative"):
+            return True, f"style:{style_clean}"
+        intent = detect_diversity_intent(prompt, group)
+        if intent:
+            return True, f"intent:{intent}"
+        return False, "specialist_deterministic"
+
     def select(
         self,
         *,
@@ -1768,6 +1882,8 @@ class PolicyRouter:
         refresh_catalog: bool = False,
         in_flight: Any = None,
         deterministic: bool = False,
+        diversify: bool | None = None,
+        group: str | None = None,
         rng: Any = None,
         cohort_total_before: int = 0,
         cohort_lightweight_before: int = 0,
@@ -1994,10 +2110,14 @@ class PolicyRouter:
                 "selection_mode": "explicit",
                 "selection_strategy": "explicit",
                 "selection_probability": 1.0,
+                "diversify_active": False,
+                "diversity_reason": "explicit_model",
                 "top_model": matched_cat.model_key,
                 "lightweight_quota_applied": False,
                 "lightweight_fallback": False,
                 "candidate_probabilities": {matched_cat.model_key: 1.0},
+                "diversity_probabilities": {matched_cat.model_key: 1.0},
+                "candidate_scores": {},
                 "catalog_source": catalog_source,
                 "score": None,
                 "breakdown": None,
@@ -2094,31 +2214,62 @@ class PolicyRouter:
             pool = all_candidates
             lightweight_quota_applied = False
 
-        exp = policy.defaults.score_exponent
-        weights = [max(0.0, float(c["total_score"])) for c in pool]
-        if sum(weights) <= 0.0:
-            weights = [1.0 for _ in pool]
-        if exp != 1.0:
-            weights = [w**exp if w > 0.0 else 0.0 for w in weights]
-            if sum(weights) <= 0.0:
-                weights = [1.0 for _ in pool]
-        w_sum = sum(weights)
-        probs = [w / w_sum for w in weights]
+        diversify_active, diversity_reason = self.resolve_diversity_decision(
+            policy=policy,
+            role_pol=role_pol,
+            role_clean=role_clean,
+            style_clean=style_clean,
+            prompt=prompt,
+            group=group,
+            deterministic=deterministic,
+            diversify=diversify,
+        )
 
-        eff_strategy = "deterministic" if deterministic else policy.defaults.selection_strategy
-        if eff_strategy == "deterministic" or len(pool) == 1:
-            winner_idx = 0
-        else:
+        div_pool = pool
+        min_ratio_cut = policy.defaults.diversity_min_score_ratio
+        if min_ratio_cut > 0.0 and len(pool) > 2:
+            top_score = pool[0]["total_score"]
+            if top_score > 0:
+                filtered_div = [c for c in pool if c["total_score"] >= top_score * min_ratio_cut]
+                div_pool = filtered_div if len(filtered_div) >= 2 else pool[:2]
+            else:
+                div_pool = pool[:2]
+
+        exp = policy.defaults.score_exponent
+        div_weights = [max(0.0, float(c["total_score"])) for c in div_pool]
+        if sum(div_weights) <= 0.0:
+            div_weights = [1.0 for _ in div_pool]
+        if exp != 1.0:
+            div_weights = [w**exp if w > 0.0 else 0.0 for w in div_weights]
+            if sum(div_weights) <= 0.0:
+                div_weights = [1.0 for _ in div_pool]
+        div_w_sum = sum(div_weights)
+        div_probs = [w / div_w_sum for w in div_weights]
+        diversity_probabilities = {
+            c["catalog"].model_key: round(p, 4) for c, p in zip(div_pool, div_probs)
+        }
+
+        if diversify_active and len(div_pool) > 1:
+            eff_strategy = "proportional"
             u = rng.random() if rng is not None else _SYS_RNG.random()
             cum = 0.0
-            winner_idx = len(pool) - 1
-            for idx, p in enumerate(probs):
+            winner_idx = len(div_pool) - 1
+            for idx, p in enumerate(div_probs):
                 cum += p
                 if u <= cum:
                     winner_idx = idx
                     break
+            winner = div_pool[winner_idx]
+            sel_prob = round(div_probs[winner_idx], 4)
+            cand_probs = diversity_probabilities
+            alts = [c["catalog"].model_key for idx, c in enumerate(div_pool) if idx != winner_idx][:3]
+        else:
+            eff_strategy = "deterministic"
+            winner = pool[0]
+            sel_prob = 1.0
+            cand_probs = {winner["catalog"].model_key: 1.0}
+            alts = [c["catalog"].model_key for c in pool[1:4]]
 
-        winner = pool[winner_idx]
         cat = winner["catalog"]
         chosen_var, var_status = normalize_variant("", effort, cat, strict_variant=False)
         final_model = f"{cat.model_key}#{chosen_var}" if chosen_var else cat.model_key
@@ -2139,7 +2290,9 @@ class PolicyRouter:
             "style_inferred": style_inferred,
             "selection_mode": "auto",
             "selection_strategy": eff_strategy,
-            "selection_probability": round(probs[winner_idx], 4),
+            "selection_probability": sel_prob,
+            "diversify_active": diversify_active,
+            "diversity_reason": diversity_reason,
             "top_model": top_model,
             "lightweight_quota_applied": lightweight_quota_applied,
             "lightweight_fallback": lightweight_fallback,
@@ -2148,15 +2301,15 @@ class PolicyRouter:
                 "lightweight_before": int(cohort_lightweight_before),
                 "required_lightweight": required_light,
             },
-            "candidate_probabilities": {
-                c["catalog"].model_key: round(p, 4) for c, p in zip(pool, probs)
-            },
+            "candidate_probabilities": cand_probs,
+            "diversity_probabilities": diversity_probabilities,
+            "candidate_scores": {c["catalog"].model_key: c["total_score"] for c in pool},
             "catalog_source": catalog_source,
             "score": winner["total_score"],
             "breakdown": winner["breakdown"],
             "task_scores": winner["task_scores"],
             "personality_scores": winner["personality_scores"],
-            "alternatives": [c["catalog"].model_key for idx, c in enumerate(pool) if idx != winner_idx][:3],
+            "alternatives": alts,
             "go_usage": go_usage.to_dict() if go_usage else None,
         }
 
@@ -2245,6 +2398,8 @@ class PolicyRouter:
         role: str | None = None,
         style: str | None = None,
         zdr_only: bool | None = None,
+        diversify: bool | None = None,
+        include_disabled: bool = False,
         refresh: bool = False,
         count: int = 1,
         in_flight: Any = None,
@@ -2272,8 +2427,21 @@ class PolicyRouter:
                 zdr_only=eff_zdr,
                 refresh_catalog=False,
                 deterministic=True,
+                diversify=diversify,
                 in_flight=in_flight,
             )
+            would_div, div_trig = self.resolve_diversity_decision(
+                policy=policy,
+                role_pol=role_pol,
+                role_clean=role_name,
+                style_clean=style_name,
+                prompt="",
+                group=None,
+                deterministic=False,
+                diversify=diversify,
+            )
+            routing_preview["would_diversify"] = would_div
+            routing_preview["diversity_trigger"] = div_trig
         except PolicyError as exc:
             routing_preview = {"error": str(exc)}
 
@@ -2281,17 +2449,21 @@ class PolicyRouter:
         if count_clamped >= 2:
             batch_preview = []
             light_so_far = 0
+            sim_model_counts: dict[str, int] = {}
             for idx in range(count_clamped):
                 try:
                     bsel = self.select(
                         role=role_name if role_pol else None,
                         style=style_name if style_name else None,
                         zdr_only=eff_zdr,
+                        diversify=diversify,
+                        active_model_counts=sim_model_counts,
                         refresh_catalog=False,
                         cohort_total_before=idx,
                         cohort_lightweight_before=light_so_far,
                         in_flight=in_flight,
                     )
+                    sim_model_counts[bsel["base_model"]] = sim_model_counts.get(bsel["base_model"], 0) + 1
                     if bsel.get("lightweight"):
                         light_so_far += 1
                     batch_preview.append(
@@ -2301,11 +2473,41 @@ class PolicyRouter:
                             "lightweight": bsel["lightweight"],
                             "probability": bsel["selection_probability"],
                             "lightweight_quota_applied": bsel["lightweight_quota_applied"],
+                            "diversify_active": bsel["diversify_active"],
+                            "selection_strategy": bsel["selection_strategy"],
                         }
                     )
                 except PolicyError as exc:
                     batch_preview.append({"agent_index": idx + 1, "error": str(exc)})
                     break
+
+        role_leaders: dict[str, dict[str, Any]] = {}
+        for r_key, r_pol in policy.roles.items():
+            rcands, _ = self._evaluate_all(
+                catalog,
+                policy,
+                r_pol,
+                None,
+                go_usage,
+                {"text"},
+                1,
+                set(),
+                set(),
+                eff_zdr,
+                False,
+                {},
+                {},
+                now,
+                include_payg=False,
+            )
+            if rcands:
+                top_c = rcands[0]
+                role_leaders[r_key] = {
+                    "model": top_c["catalog"].model_key,
+                    "score": top_c["total_score"],
+                    "lightweight": top_c["lightweight"],
+                    "diversify_by_default": r_pol.diversify_by_default,
+                }
 
         details: list[dict[str, Any]] = []
         filtered_keys: list[str] = []
@@ -2316,12 +2518,24 @@ class PolicyRouter:
                 continue
             prov = policy.providers.get(cat.provider_id)
             prof = policy.models.get(cat.model_key)
+            denied = bool(prov and _matches_any_pattern(cat.model_id, cat.model_key, prov.deny_models))
+            policy_disabled = bool((prov is not None and not prov.enabled) or (prof is not None and not prof.enabled))
+            if not include_disabled:
+                if prov is None or not prov.enabled or not cat.enabled:
+                    continue
+                if prof is not None and not prof.enabled:
+                    continue
+                if prof is None and not prov.allow_unlisted_models:
+                    continue
+                if denied:
+                    continue
+                if not _matches_any_pattern(cat.model_id, cat.model_key, prov.allow_models):
+                    continue
             lineage = resolve_lineage(cat.model_key, cat, policy)
             eff_model_zdr = self._effective_zdr(cat.model_key, prov, policy) if prov else False
             if eff_zdr and not eff_model_zdr:
                 continue
             filtered_keys.append(cat.model_key)
-            denied = bool(prov and _matches_any_pattern(cat.model_id, cat.model_key, prov.deny_models))
             cooldown = self.cooldowns.get_model_block(cat.model_key) or (
                 self.cooldowns.get_provider_block(cat.provider_id)[0]
                 if self.cooldowns.get_provider_block(cat.provider_id)
@@ -2349,8 +2563,10 @@ class PolicyRouter:
                     "task_scores": eff_task,
                     "personality_scores": eff_pers,
                     "tags": list(prof.tags) if prof else [],
+                    "notes": prof.notes if prof else "",
                     "night_discount_active": night_bonus > 0,
                     "policy_denied": denied,
+                    "policy_disabled": policy_disabled,
                     "cooldown": cooldown,
                 }
             )
@@ -2365,6 +2581,7 @@ class PolicyRouter:
             "all_keys": [c.model_key for c in catalog],
             "filtered_keys": filtered_keys,
             "model_details": details,
+            "role_leaders": role_leaders,
             "routing_preview": routing_preview,
             "batch_preview": batch_preview,
             "catalog_source": catalog_source,

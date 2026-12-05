@@ -1,4 +1,4 @@
-# opencode-mcp v0.4.0 선언형 모델·구독·다변화 확률 라우팅 정책 파일
+# opencode-mcp v0.5.0 선언형 모델·매니저 점수판·조건부 출력 다양성 정책 파일
 #
 # Artificial Analysis(https://artificialanalysis.ai/)의 업무 종류별 벤치마크(task_scores)와
 # AA-PersonalityBench 성격·소통 지표(personality_scores)를 결합해 역할(role)·성격(style)·프롬프트별로
@@ -15,15 +15,18 @@ version = 2
 role = "coding"
 style = "auto"
 zdr_only = false
-quota_unknown_mode = "degrade"   # degrade | block | ignore
-degrade_penalty = 60
+quota_unknown_mode = "ignore"    # 남은 할당량은 점수에 미반영 (hard limited만 차단)
+degrade_penalty = 0
 tag_bonus = 10
 diversity_bonus = 120
 auto_infer_from_prompt = true
 active_model_penalty = 35
 use_aa_cache = true
-selection_strategy = "proportional"       # proportional(점수 비례 확률) | deterministic(최고점 고정)
-score_exponent = 1.0                    # 1.0 = 점수 비례 선형 확률
+prefer_aa_cache = true                    # aa_benchmarks.json 라이브 동기화 점수 우선 적용
+ignore_remaining_quota = true             # 남은 구독 할당량 %는 순위·확률에 미반영
+selection_strategy = "conditional"        # conditional(다양성 필요 시만 확률) | proportional | deterministic
+score_exponent = 2.5                    # 다양성 발동 시 상위 후보 집중 지수
+diversity_min_score_ratio = 0.70          # 다양성 발동 시 1위 점수의 70% 이상만 풀에 포함
 min_multi_agent_lightweight_ratio = 0.50 # 동시/그룹 다중 에이전트 시 최소 50% 경량 모델 강제
 dedupe_same_model = true                # 동일 모델 ID 중복(프로바이더 클론) 상위 1개만 후보 유지
 
@@ -54,21 +57,18 @@ protected_paths = [
 [providers."alibaba-token-plan"]
 enabled = true
 billing_mode = "flat"            # flat(정액) | shared_quota(소액 공유한도) | payg(종량제)
-priority = 12
+priority = 10                    # 비PAYG 정액/공유구독 우선순위 동등화 (순수 성능 기준 평가)
 max_concurrency = 6
 default_zdr = true
 allow_unlisted_models = true
 allow_models = ["*"]
 deny_models = ["kimi-k2.6", "kimi-k2.7-code", "glm-5.1"] # Personal Edition 미지원/오류 모델 차단
-discount_windows = [
-  { tz = "Asia/Seoul", start = "23:00", end = "09:00", bonus = 60, models = ["qwen3.8-max", "qwen3.8-flash"] },
-  { tz = "Asia/Seoul", start = "23:00", end = "09:00", bonus = 50, models = ["deepseek-v4.1-flash*", "deepseek-v4-pro-0813"] },
-]
+discount_windows = []            # 야간 할인 보너스 제거: 시간·할당량 무관 순수 성능 우선
 
 [providers."opencode-go"]
 enabled = true
 billing_mode = "shared_quota"
-priority = 4
+priority = 10                    # Alibaba와 동등 우선순위: 모델 순수 성능만으로 비교
 max_concurrency = 3
 default_zdr = false
 allow_unlisted_models = false
@@ -109,7 +109,8 @@ deny_models = []
 default_agent = "build"
 prefer_tags = ["coding", "tool-use"]
 require_tags = []
-quota_penalty_weight = 1.0
+quota_penalty_weight = 0.0
+diversify_by_default = false
 task_blend = 0.68
 personality_blend = 0.32
 task_weights = { coding = 0.55, agentic = 0.25, long_context = 0.10, speed = 0.10 }
@@ -119,7 +120,8 @@ personality_weights = { organization = 0.40, transparency = 0.25, informativenes
 default_agent = "build"
 prefer_tags = ["terminal", "tool-use", "coding"]
 require_tags = []
-quota_penalty_weight = 1.0
+quota_penalty_weight = 0.0
+diversify_by_default = false
 task_blend = 0.65
 personality_blend = 0.35
 task_weights = { agentic = 0.75, coding = 0.15, speed = 0.10 }
@@ -129,7 +131,8 @@ personality_weights = { conciseness = 0.55, organization = 0.25, slop = -0.20 }
 default_agent = "plan"
 prefer_tags = ["research", "reasoning"]
 require_tags = []
-quota_penalty_weight = 1.0
+quota_penalty_weight = 0.0
+diversify_by_default = false
 task_blend = 0.72
 personality_blend = 0.28
 task_weights = { knowledge = 0.50, reasoning = 0.25, professional = 0.15, long_context = 0.10 }
@@ -141,7 +144,8 @@ prefer_tags = ["review", "reasoning"]
 require_tags = ["review"]
 diversity = "cross_provider"
 diversity_bonus = 120
-quota_penalty_weight = 0.2
+quota_penalty_weight = 0.0
+diversify_by_default = true
 task_blend = 0.72
 personality_blend = 0.28
 task_weights = { coding = 0.40, reasoning = 0.25, long_context = 0.20, knowledge = 0.15 }
@@ -151,7 +155,8 @@ personality_weights = { transparency = 0.30, informativeness = 0.25, conciseness
 default_agent = "plan"
 prefer_tags = ["planning", "reasoning", "research"]
 require_tags = []
-quota_penalty_weight = 1.0
+quota_penalty_weight = 0.0
+diversify_by_default = false
 task_blend = 0.72
 personality_blend = 0.28
 task_weights = { professional = 0.35, reasoning = 0.30, agentic = 0.25, long_context = 0.10 }
@@ -161,7 +166,8 @@ personality_weights = { organization = 0.35, informativeness = 0.30, conviction 
 default_agent = "build"
 prefer_tags = ["writing", "research"]
 require_tags = []
-quota_penalty_weight = 1.0
+quota_penalty_weight = 0.0
+diversify_by_default = false
 task_blend = 0.55
 personality_blend = 0.45
 task_weights = { professional = 0.45, knowledge = 0.30, reasoning = 0.25 }
@@ -171,7 +177,8 @@ personality_weights = { expressiveness = 0.40, informativeness = 0.25, warmth = 
 default_agent = "explore"
 prefer_tags = ["fast"]
 require_tags = []
-quota_penalty_weight = 1.0
+quota_penalty_weight = 0.0
+diversify_by_default = false
 task_blend = 0.75
 personality_blend = 0.25
 task_weights = { speed = 0.70, coding = 0.15, long_context = 0.15 }
@@ -181,7 +188,8 @@ personality_weights = { organization = 0.45, conciseness = 0.35, slop = -0.20 }
 default_agent = "plan"
 prefer_tags = ["multimodal", "research"]
 require_tags = []
-quota_penalty_weight = 1.0
+quota_penalty_weight = 0.0
+diversify_by_default = false
 task_blend = 0.75
 personality_blend = 0.25
 task_weights = { multimodal = 0.75, long_context = 0.15, knowledge = 0.10 }
@@ -191,7 +199,8 @@ personality_weights = { organization = 0.65, transparency = 0.20, slop = -0.15 }
 default_agent = "plan"
 prefer_tags = ["reasoning", "research"]
 require_tags = []
-quota_penalty_weight = 1.0
+quota_penalty_weight = 0.0
+diversify_by_default = false
 task_blend = 0.80
 personality_blend = 0.20
 task_weights = { reasoning = 0.65, knowledge = 0.20, coding = 0.15 }
@@ -201,7 +210,8 @@ personality_weights = { transparency = 0.35, conviction = 0.35, informativeness 
 default_agent = "build"
 prefer_tags = ["creative", "writing"]
 require_tags = []
-quota_penalty_weight = 1.0
+quota_penalty_weight = 0.0
+diversify_by_default = true
 task_blend = 0.45
 personality_blend = 0.55
 task_weights = { professional = 0.35, reasoning = 0.35, knowledge = 0.30 }
@@ -253,7 +263,7 @@ personality_scores = { expressiveness = 96.2, organization = 41.1, informativene
 notes = "AA OpenCode 에이전트 공식 검증, SciCode·터미널 주력"
 
 [models."alibaba-token-plan/glm-5.2"]
-enabled = true
+enabled = false
 lineage = "glm"
 zdr = true
 lightweight = false
@@ -279,7 +289,7 @@ personality_scores = { expressiveness = 100.0, organization = 21.1, informativen
 notes = "AA 종합·사실성(Omni +27.7)·서술·멀티모달 최상위"
 
 [models."alibaba-token-plan/qwen3.8-max"]
-enabled = true
+enabled = false
 lineage = "qwen"
 zdr = true
 lightweight = false
@@ -305,7 +315,7 @@ personality_scores = { expressiveness = 48.0, organization = 52.0, informativene
 notes = "야간 60% 할인 경량 고속"
 
 [models."alibaba-token-plan/qwen3.7-max"]
-enabled = true
+enabled = false
 lineage = "qwen"
 zdr = true
 lightweight = false
@@ -318,7 +328,7 @@ personality_scores = { expressiveness = 48.0, organization = 52.0, informativene
 notes = "텍스트 추론(GPQA 92.3%)"
 
 [models."alibaba-token-plan/qwen3.7-plus"]
-enabled = true
+enabled = false
 lineage = "qwen"
 zdr = true
 lightweight = false
@@ -331,7 +341,7 @@ personality_scores = { expressiveness = 48.0, organization = 52.0, informativene
 notes = "경량 멀티모달·리서치"
 
 [models."alibaba-token-plan/qwen3.6-plus"]
-enabled = true
+enabled = false
 lineage = "qwen"
 zdr = true
 lightweight = false
@@ -344,7 +354,7 @@ personality_scores = { expressiveness = 48.0, organization = 52.0, informativene
 notes = "구버전 Plus 백업"
 
 [models."alibaba-token-plan/qwen3.6-flash"]
-enabled = true
+enabled = false
 lineage = "qwen"
 zdr = true
 lightweight = true
@@ -370,7 +380,7 @@ personality_scores = { expressiveness = 49.9, organization = 91.2, informativene
 notes = "169 tok/s, 구조화(91.2)·반박(92.5)·코딩 강점, 야간 50% 할인"
 
 [models."alibaba-token-plan/deepseek-v4.1-flash"]
-enabled = true
+enabled = false
 lineage = "deepseek"
 zdr = true
 lightweight = true
@@ -383,7 +393,7 @@ personality_scores = { expressiveness = 62.4, organization = 100.0, informativen
 notes = "216 tok/s 초고속·구조화(100.0) 1위, 야간 50% 할인"
 
 [models."alibaba-token-plan/deepseek-v4-pro"]
-enabled = true
+enabled = false
 lineage = "deepseek"
 zdr = true
 lightweight = false
@@ -396,7 +406,7 @@ personality_scores = { expressiveness = 48.0, organization = 52.0, informativene
 notes = "정액제 DeepSeek Pro 추론"
 
 [models."alibaba-token-plan/deepseek-v4-pro-0813"]
-enabled = true
+enabled = false
 lineage = "deepseek"
 zdr = true
 lightweight = false
@@ -409,7 +419,7 @@ personality_scores = { expressiveness = 48.0, organization = 52.0, informativene
 notes = "야간 50% 할인 대상 Pro"
 
 [models."alibaba-token-plan/deepseek-v4-flash-0731"]
-enabled = true
+enabled = false
 lineage = "deepseek"
 zdr = true
 lightweight = true

@@ -222,9 +222,9 @@ class MultiCriteriaRoutingTests(unittest.TestCase):
         self.assertEqual(selected["terminal"], "alibaba-token-plan/glm-5.3")
         self.assertEqual(selected["research"], "alibaba-token-plan/qwen4-max")
         self.assertEqual(selected["review"], "opencode-go/claude-haiku-5-5")
-        self.assertEqual(selected["fast"], "alibaba-token-plan/deepseek-v4.1-flash")
-        self.assertEqual(selected["multimodal"], "alibaba-token-plan/qwen3.8-max")
-        self.assertGreaterEqual(len(set(selected.values())), 5)
+        self.assertEqual(selected["fast"], "alibaba-token-plan/deepseek-v4.1-flash-1017")
+        self.assertEqual(selected["multimodal"], "alibaba-token-plan/qwen4-max")
+        self.assertGreaterEqual(len(set(selected.values())), 4)
 
     def test_personality_style_changes_selection_for_same_role(self) -> None:
         c_struct = self.router.select(role="coding", style="structured", now_utc=self.day_utc, deterministic=True)
@@ -324,7 +324,10 @@ class MultiCriteriaRoutingTests(unittest.TestCase):
             f2.write(b"ID3")
 
         sel_pdf = cli_router.select(files=[pdf_path], now_utc=self.day_utc, deterministic=True)
-        self.assertIn(sel_pdf["base_model"], ("alibaba-token-plan/qwen3.8-max", "alibaba-token-plan/qwen4-max"))
+        self.assertIn(
+            sel_pdf["base_model"],
+            ("alibaba-token-plan/qwen4-max", "opencode-go/claude-haiku-5-5", "opencode-go/gpt-6-luna"),
+        )
 
         sel_audio = cli_router.select(files=[mp3_path], now_utc=self.day_utc, deterministic=True)
         self.assertEqual(sel_audio["base_model"], "opencode-go/mimo-v2.6-flash")

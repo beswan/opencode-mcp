@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight, robust Stdio MCP server (v0.4.0) wrapping the local OpenCode CLI."""
+"""Lightweight, robust Stdio MCP server (v0.5.0) wrapping the local OpenCode CLI."""
 
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ from workers import (
 )
 
 SERVER_NAME = "opencode-mcp"
-SERVER_VERSION = "v0.4.0"
+SERVER_VERSION = "v0.5.0"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
@@ -583,8 +583,14 @@ def _as_int_strict(val: Any, name: str) -> int:
     return int(val)
 
 
+def _as_bool_strict(val: Any, name: str) -> bool:
+    if not isinstance(val, bool):
+        raise OpenCodeExecutionError(f"`{name}` must be boolean.", {"code": "invalid_args"})
+    return val
+
+
 class ToolHandlers:
-    """Implements the 5 MCP tools exposed by opencode-mcp v0.4.0."""
+    """Implements the 5 MCP tools exposed by opencode-mcp v0.5.0."""
 
     def __init__(
         self,
@@ -719,6 +725,8 @@ class ToolHandlers:
             "lightweight": bool(selection.get("lightweight", False)),
             "selection_strategy": selection.get("selection_strategy"),
             "selection_probability": selection.get("selection_probability"),
+            "diversify_active": bool(selection.get("diversify_active", False)),
+            "diversity_reason": selection.get("diversity_reason"),
             "lightweight_quota_applied": bool(selection.get("lightweight_quota_applied", False)),
             "variant": selection["variant"],
             "variant_status": selection["variant_status"],
@@ -768,6 +776,8 @@ class ToolHandlers:
             "lightweight": bool(selection.get("lightweight", False)),
             "selection_strategy": selection.get("selection_strategy"),
             "selection_probability": selection.get("selection_probability"),
+            "diversify_active": bool(selection.get("diversify_active", False)),
+            "diversity_reason": selection.get("diversity_reason"),
             "lightweight_quota_applied": bool(selection.get("lightweight_quota_applied", False)),
             "variant": selection["variant"],
             "variant_status": selection["variant_status"],
@@ -905,6 +915,7 @@ class ToolHandlers:
         zdr_only = args.get("zdr_only")
         if zdr_only is not None and not isinstance(zdr_only, bool):
             raise OpenCodeExecutionError("`zdr_only` must be boolean.", {"code": "invalid_args"})
+        diversify = _as_bool_strict(args["diversify"], "diversify") if ("diversify" in args and args["diversify"] is not None) else None
 
         group = args.get("group")
         if group is not None and not isinstance(group, str):
@@ -976,6 +987,8 @@ class ToolHandlers:
                 active_author_lineage=recent_lineage,
                 cohort_total_before=tot_before,
                 cohort_lightweight_before=light_before,
+                diversify=diversify,
+                group=group_clean,
                 in_flight=in_flight,
             )
             if participates_cohort:
@@ -1089,6 +1102,8 @@ class ToolHandlers:
                             cohort_total_before=r_tot,
                             cohort_lightweight_before=r_light,
                             force_lightweight=True if selection.get("lightweight_quota_applied") else None,
+                            diversify=diversify,
+                            group=group_clean,
                             in_flight=in_flight,
                         )
                         if participates_cohort:
@@ -1289,6 +1304,14 @@ class ToolHandlers:
                 )
             style = style.strip().lower()
         zdr_only = args.get("zdr_only")
+        if zdr_only is not None and not isinstance(zdr_only, bool):
+            raise OpenCodeExecutionError("`zdr_only` must be boolean.", {"code": "invalid_args"})
+        diversify = _as_bool_strict(args["diversify"], "diversify") if ("diversify" in args and args["diversify"] is not None) else None
+        include_disabled = (
+            _as_bool_strict(args["include_disabled"], "include_disabled")
+            if ("include_disabled" in args and args["include_disabled"] is not None)
+            else False
+        )
         count = max(1, min(16, _as_int_strict(args.get("count", 1), "count")))
 
         benchmark_sync = None
@@ -1302,6 +1325,8 @@ class ToolHandlers:
             role=role,
             style=style,
             zdr_only=zdr_only,
+            diversify=diversify,
+            include_disabled=include_disabled,
             refresh=refresh,
             count=count,
             in_flight=in_flight,
@@ -1321,17 +1346,33 @@ class ToolHandlers:
         cand_probs = rp.get("candidate_probabilities") if isinstance(rp, dict) else {}
         if not isinstance(cand_probs, dict):
             cand_probs = {}
+        div_probs = rp.get("diversity_probabilities") if isinstance(rp, dict) else {}
+        if not isinstance(div_probs, dict):
+            div_probs = {}
+        role_leaders = info.get("role_leaders") or {}
+
         lines = [
             f"Default Model: {default_model}",
-            f"Matching Models: {len(filtered)} (Total Available: {len(all_models)})",
+            f"Matching Models: {len(filtered)} (Total Catalog: {len(all_models)}, include_disabled={include_disabled})",
         ]
+        if isinstance(rp, dict) and "would_diversify" in rp:
+            lines.append(
+                f"Role Preview ({rp.get('role', '-')}, style={rp.get('style', 'auto')}): "
+                f"diversify_by_default={rp['would_diversify']} ({rp.get('diversity_trigger')})"
+            )
+        if role_leaders:
+            lead_parts = [
+                f"{rk}={rv['model']}({rv['score']}{',div' if rv.get('diversify_by_default') else ''})"
+                for rk, rv in role_leaders.items()
+            ]
+            lines.append(f"Role Leaders: {'; '.join(lead_parts)}")
         if benchmark_sync:
             lines.append(
                 f"Artificial Analysis Sync: synced={benchmark_sync['synced_count']}, pool={benchmark_sync['personality_pool_size']}"
             )
         if info.get("batch_preview"):
             batch_desc = ", ".join(
-                f"#{b['agent_index']}:{b.get('model', '?')}{'(light)' if b.get('lightweight') else ''}"
+                f"#{b['agent_index']}:{b.get('model', '?')}{'(light)' if b.get('lightweight') else '(heavy)'}"
                 for b in info["batch_preview"]
             )
             lines.append(f"Batch Cohort Preview (count={count}): {batch_desc}")
@@ -1339,17 +1380,22 @@ class ToolHandlers:
             lines.append(f"\n[{provider}] ({len(grouped[provider])})")
             for m in grouped[provider]:
                 suffix = " (default)" if m == default_model else ""
-                if details_flag and m in detail_by_key:
-                    d = detail_by_key[m]
+                d = detail_by_key.get(m)
+                if d is not None:
+                    tier = "lightweight" if d.get("lightweight") else "heavy"
+                    billing_lbl = "PAYG(allow_payg)" if d.get("billing") == "payg" else d.get("billing", "unknown")
                     flags = [
-                        d["billing"],
-                        f"lineage={d['lineage']}",
-                        f"zdr={d['zdr']}",
-                        f"lightweight={d.get('lightweight', False)}",
+                        tier,
+                        billing_lbl,
+                        f"mods={','.join(d.get('input_modalities') or ('text',))}",
                         f"score={d['score']}",
                     ]
-                    if m in cand_probs:
-                        flags.append(f"prob={cand_probs[m]*100:.1f}%")
+                    if details_flag:
+                        flags.extend([f"lineage={d['lineage']}", f"zdr={d['zdr']}"])
+                        if m in cand_probs:
+                            flags.append(f"prob={cand_probs[m]*100:.1f}%")
+                        if m in div_probs:
+                            flags.append(f"div_prob={div_probs[m]*100:.1f}%")
                     ts = d.get("task_scores") or {}
                     ps = d.get("personality_scores") or {}
                     if ts:
@@ -1360,10 +1406,14 @@ class ToolHandlers:
                         flags.append(
                             f"pers(org={ps.get('organization', '-')},trn={ps.get('transparency', '-')},expr={ps.get('expressiveness', '-')},slop={ps.get('slop', '-')},conc={ps.get('conciseness', '-')})"
                         )
-                    if d["night_discount_active"]:
+                    if details_flag and d["night_discount_active"]:
                         flags.append("night_discount")
                     if d["policy_denied"]:
                         flags.append("DENIED")
+                    if d.get("policy_disabled"):
+                        flags.append("DISABLED")
+                    if d.get("notes"):
+                        flags.append(f"notes={d['notes']}")
                     lines.append(f"  - {m}{suffix} [{', '.join(flags)}]")
                 else:
                     lines.append(f"  - {m}{suffix}")
@@ -1377,6 +1427,7 @@ class ToolHandlers:
                 "models": filtered,
                 "by_provider": grouped,
                 "model_details": info["model_details"],
+                "role_leaders": role_leaders,
                 "routing_preview": info["routing_preview"],
                 "batch_preview": info.get("batch_preview"),
                 "catalog_source": info["catalog_source"],
@@ -1627,10 +1678,11 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "name": "opencode_run",
         "title": "Run OpenCode Agent",
         "description": (
-            "Delegate a coding, research, code-review, or planning task to the local OpenCode agent "
-            "(with declarative billing- & capability-aware model routing via routing_policy.toml), "
-            "or continue an existing session via `session_id`. Supports synchronous runs with automatic "
-            "160s background handover (never lost to 180s RPC timeouts) or immediate `run_in_background=true`."
+            "Delegate a coding, research, code-review, or planning task to the local OpenCode agent. "
+            "Manager models can inspect active capabilities via `opencode_models` and pin a specific `model` at their discretion, "
+            "or omit/`auto` for quota-neutral top-1 specialist routing (conditional score-proportional sampling engages only when "
+            "output diversity is needed via `review`/`creative`, `critical`/`creative` style, brainstorm/debate/comparison prompts, or `diversify=true`). "
+            "Supports 160s background handover and immediate `run_in_background=true`."
         ),
         "inputSchema": {
             "type": "object",
@@ -1642,9 +1694,9 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "model": {
                     "type": "string",
                     "description": (
-                        "Optional model ID (`provider/model` or bare model name), `'auto'`, or role alias. "
-                        "Omit or pass `'auto'` to select automatically via routing_policy.toml. Explicit PAYG models "
-                        "(`deepseek/*`) require user confirmation (`allow_payg=true`)."
+                        "Optional explicit model (`provider/model` or bare model name — recommended when the manager chooses from `opencode_models` scorecard), "
+                        "`'auto'`, or role alias. When omitted/`'auto'`, selects deterministically by specialist capability unless diversity is needed. "
+                        "Explicit PAYG models (`deepseek/*`) require user confirmation (`allow_payg=true`)."
                     ),
                 },
                 "agent": {
@@ -1778,6 +1830,10 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "boolean",
                     "description": "Prepend concise `[Worker Context]` metadata header (auto-enabled when `role`/`run_in_background`/`group` is set).",
                 },
+                "diversify": {
+                    "type": "boolean",
+                    "description": "Optional override for multi-model output diversity: `true` enables score-proportional random sampling across top candidates; `false` forces top-1 deterministic specialist selection; omit to auto-trigger only on divergent/verification tasks.",
+                },
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -1841,6 +1897,15 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "zdr_only": {
                     "type": "boolean",
                     "description": "Filter models to ZDR-certified only.",
+                },
+                "diversify": {
+                    "type": "boolean",
+                    "description": "Preview multi-agent selection with diversity explicitly enabled (`true`) or disabled (`false`).",
+                },
+                "include_disabled": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include policy-disabled or denied superseded models in listing (default false keeps only active roster).",
                 },
             },
             "additionalProperties": False,
@@ -2212,11 +2277,13 @@ class MCPServer:
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                     "instructions": (
-                        "Local OpenCode CLI agent integration (v0.4.0) with declarative routing_policy.toml & "
-                        "Artificial Analysis multi-dimensional task + personality score-proportional probabilistic routing "
-                        "(>=50% lightweight enforcement across multi-agent cohorts; alibaba-token-plan/*, opencode-go/*, deepseek/*). "
-                        "Use `opencode_run` for sync/async tasks (long sync runs promote cleanly to background at 160s), "
-                        "`opencode_workers` to wait/send/interrupt/kill workers, `opencode_models` to inspect policy & AA metadata, "
+                        "Local OpenCode CLI agent integration (v0.5.0) with Manager-Discretion scorecard & conditional output diversity. "
+                        "Call `opencode_models` to view active latest-generation models (tier, modalities, AA 8-task & 9-personality scores, and `role_leaders`) "
+                        "and pin a specific `model` on `opencode_run` at your discretion. When `model` is omitted/`auto`, routing is quota-neutral deterministic top-1 "
+                        "specialist selection on convergent tasks and activates score-proportional sampling ONLY when output diversity is needed "
+                        "(`role=review|creative`, `style=critical|creative`, brainstorm/debate/comparison prompts, ensemble group labels, or `diversify=true`), "
+                        "while still enforcing >=50% lightweight models across multi-agent cohorts. "
+                        "Use `opencode_run` for sync/async tasks (long sync runs promote cleanly to background at 160s), `opencode_workers` to wait/send/interrupt/kill workers, "
                         "`opencode_sessions` to manage sessions, and `opencode_health` for diagnostics. "
                         "NEVER set `allow_payg=true` without asking the user first."
                     ),

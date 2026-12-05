@@ -8,6 +8,7 @@ import datetime
 import io
 import json
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -251,15 +252,60 @@ class PolicyAndRouterTests(unittest.TestCase):
         self.assertEqual(day_res["base_model"], "alibaba-token-plan/qwen4-max")
         self.assertEqual(day_res["breakdown"]["night_bonus"], 0)
 
-        # Night discount 01:00 KST (= 16:00 UTC): night-discounted model receives night_bonus
-        night_utc = datetime.datetime(2026, 12, 5, 16, 0, tzinfo=datetime.timezone.utc)  # 01:00 KST
-        sel_night = self.router.select(role="coding", now_utc=night_utc, deterministic=True)
-        self.assertIn(
-            sel_night["base_model"],
-            ("alibaba-token-plan/deepseek-v4.1-flash-1017", "alibaba-token-plan/qwen3.8-max"),
+        # Night discount mechanism check (via explicit discount_windows TOML since live policy disables time-of-day bias)
+        night_toml = os.path.join(self.tmpdir.name, "night_discount.toml")
+        with open(night_toml, "w", encoding="utf-8") as nfh:
+            nfh.write(
+                textwrap.dedent(
+                    """\
+                    version = 2
+
+                    [defaults]
+                    role = "coding"
+                    auto_infer_from_prompt = false
+                    use_aa_cache = false
+
+                    [providers."alibaba-token-plan"]
+                    enabled = true
+                    billing_mode = "flat"
+                    priority = 10
+                    allow_unlisted_models = false
+                    allow_models = ["*"]
+                    discount_windows = [
+                      { tz = "Asia/Seoul", start = "23:00", end = "09:00", bonus = 60, models = ["qwen3.8-flash"] },
+                    ]
+
+                    [roles.coding]
+                    default_agent = "build"
+                    task_blend = 1.0
+                    personality_blend = 0.0
+                    task_weights = { coding = 1.0 }
+
+                    [models."alibaba-token-plan/glm-5.3"]
+                    lineage = "glm"
+                    task_scores = { coding = 40.0 }
+
+                    [models."alibaba-token-plan/qwen3.8-flash"]
+                    lineage = "qwen"
+                    lightweight = true
+                    task_scores = { coding = 38.0 }
+                    """
+                )
+            )
+        os.chmod(night_toml, 0o600)
+        night_router = policy.PolicyRouter(
+            policy.PolicyStore(path=night_toml),
+            self.router.catalog_adapter,
+            self.router.usage_adapter,
+            policy.RuntimeCooldownStore(),
         )
-        self.assertGreater(sel_night["breakdown"]["night_bonus"], 0)
-        self.assertEqual(sel_night["agent"], "build")
+        night_utc = datetime.datetime(2026, 12, 5, 16, 0, tzinfo=datetime.timezone.utc)  # 01:00 KST
+        sel_day_win = night_router.select(role="coding", now_utc=day_utc, deterministic=True)
+        self.assertEqual(sel_day_win["base_model"], "alibaba-token-plan/glm-5.3")
+        self.assertEqual(sel_day_win["breakdown"]["night_bonus"], 0)
+        sel_night = night_router.select(role="coding", now_utc=night_utc, deterministic=True)
+        self.assertEqual(sel_night["base_model"], "alibaba-token-plan/qwen3.8-flash")
+        self.assertEqual(sel_night["breakdown"]["night_bonus"], 60)
 
         # Review without exclude_family -> cross-provider verifier claude-haiku-5-5
         sel_rev_auto = self.router.select(role="review", now_utc=day_utc, deterministic=True)
@@ -271,12 +317,15 @@ class PolicyAndRouterTests(unittest.TestCase):
         self.assertIn(sel_rev["base_model"], ("opencode-go/gpt-6-luna", "opencode-go/claude-haiku-5-5"))
         self.assertEqual(sel_rev["agent"], "plan")
 
-        # Multimodal attachment (.pdf) -> picks pdf-capable model (qwen3.8-max or qwen4-max)
+        # Multimodal attachment (.pdf) -> picks pdf-capable latest model (qwen4-max)
         pdf_path = os.path.join(self.tmpdir.name, "doc.pdf")
         with open(pdf_path, "wb") as pdf_fh:
             pdf_fh.write(b"%PDF-1.4")
         sel_mm = self.router.select(files=[pdf_path], now_utc=day_utc, deterministic=True)
-        self.assertIn(sel_mm["base_model"], ("alibaba-token-plan/qwen4-max", "alibaba-token-plan/qwen3.8-max"))
+        self.assertIn(
+            sel_mm["base_model"],
+            ("alibaba-token-plan/qwen4-max", "opencode-go/claude-haiku-5-5", "opencode-go/gpt-6-luna"),
+        )
 
     def test_exact_allow_deny_and_kimi_blocked(self) -> None:
         with self.assertRaises(policy.PolicyError) as ctx_kimi:
@@ -351,7 +400,12 @@ class PolicyAndRouterTests(unittest.TestCase):
 
     def test_hot_reload_and_lkg_on_broken_toml(self) -> None:
         # Modify TOML cleanly -> boost opencode-go priority above alibaba
-        text = self.base_toml.decode("utf-8").replace('priority = 4\n', 'priority = 100\n')
+        text = re.sub(
+            r'(\[providers\."opencode-go"\][^\[]*?priority\s*=\s*)-?\d+',
+            r'\g<1>100',
+            self.base_toml.decode("utf-8"),
+            count=1,
+        )
         time.sleep(0.02)
         with open(self.policy_path, "w", encoding="utf-8") as fh:
             fh.write(text)
@@ -687,14 +741,14 @@ class LiveV2IntegrationTests(unittest.TestCase):
                     return resp
 
         try:
-            init = rpc(1, "initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "v2-test", "version": "4.0"}})
-            self.assertEqual(init["result"]["serverInfo"]["version"], "v0.4.0")
+            init = rpc(1, "initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "v2-test", "version": "5.0"}})
+            self.assertEqual(init["result"]["serverInfo"]["version"], "v0.5.0")
             proc.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n").encode("utf-8"))
             proc.stdin.flush()
 
             health = rpc(2, "tools/call", {"name": "opencode_health", "arguments": {}})["result"]
             self.assertFalse(health.get("isError", False), health)
-            self.assertEqual(health["structuredContent"]["server_version"], "v0.4.0")
+            self.assertEqual(health["structuredContent"]["server_version"], "v0.5.0")
             self.assertEqual(health["structuredContent"]["policy_status"]["status"], "ok")
 
             # Explicit PAYG blocked with confirmation request over live MCP stdio

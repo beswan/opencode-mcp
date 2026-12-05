@@ -1,4 +1,4 @@
-"""Stdlib-only Artificial Analysis benchmark & personality collector for opencode-mcp v0.4.0.
+"""Stdlib-only Artificial Analysis benchmark & personality collector for opencode-mcp v0.5.0.
 
 Collects task-specific benchmark evaluations and AA-PersonalityBench style/trait scores
 from https://artificialanalysis.ai/ Next.js RSC payloads, normalizes them into
