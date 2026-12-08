@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from policy import OpenCodeExecutionError
+from policy import OpenCodeExecutionError, classify_failure
 
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024  # 4 MiB per stream
 RESERVED_SESSION_PREFIX = "sestelegram"
@@ -277,6 +277,136 @@ def format_error_message(parsed: dict[str, Any], stderr_text: str, returncode: i
     return redact_secrets(f"opencode exited with code {returncode}: {detail or 'no output'}")
 
 
+def _run_git(args: list[str], cwd: str, timeout: int = 5) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", cwd, *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def is_git_repo(work_dir: str) -> bool:
+    res = _run_git(["rev-parse", "--is-inside-work-tree"], work_dir, timeout=4)
+    return bool(res is not None and res.returncode == 0 and res.stdout.strip() == "true")
+
+
+def _with_worktree_cli_args(cli_args: list[str], worktree: bool, worktree_name: str | None) -> list[str]:
+    if not worktree:
+        return list(cli_args)
+    if worktree_name:
+        if not WORKTREE_NAME_RE.fullmatch(worktree_name):
+            raise WorkerExecutionError(
+                f"Invalid `worktree_name` '{worktree_name}'. Must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}$.",
+                {"code": "invalid_args"},
+            )
+        return [cli_args[0], f"--worktree={worktree_name}", *cli_args[1:]]
+    return [cli_args[0], "--worktree", *cli_args[1:]]
+
+
+def _git_rev_parse_head(work_dir: str) -> str:
+    res = _run_git(["rev-parse", "--verify", "HEAD"], work_dir, timeout=3)
+    if res is not None and res.returncode == 0:
+        return res.stdout.strip()
+    return ""
+
+
+def _git_current_branch(work_dir: str) -> str:
+    res = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], work_dir, timeout=3)
+    if res is not None and res.returncode == 0:
+        return res.stdout.strip()
+    return ""
+
+
+def _resolve_worktree_via_git(base_dir: str, worktree_name: str) -> str:
+    if not worktree_name:
+        return ""
+    res = _run_git(["worktree", "list", "--porcelain"], base_dir, timeout=4)
+    if res is None or res.returncode != 0:
+        return ""
+    base_real = os.path.realpath(base_dir)
+    current_wt = ""
+    current_branch = ""
+    blocks: list[tuple[str, str]] = []
+    for raw in res.stdout.splitlines() + [""]:
+        line = raw.strip()
+        if not line:
+            if current_wt:
+                blocks.append((current_wt, current_branch))
+            current_wt = ""
+            current_branch = ""
+        elif line.startswith("worktree "):
+            current_wt = line[len("worktree ") :].strip()
+        elif line.startswith("branch "):
+            current_branch = line[len("branch ") :].strip()
+    for wt_path, br_ref in blocks:
+        if os.path.realpath(wt_path) == base_real or not os.path.isdir(wt_path):
+            continue
+        br_short = br_ref.removeprefix("refs/heads/")
+        if (
+            os.path.basename(wt_path) == worktree_name
+            or br_short == worktree_name
+            or br_short.endswith("/" + worktree_name)
+        ):
+            return wt_path
+    return ""
+
+
+def _compute_git_summary(wt_dir: str, base_commit: str) -> dict[str, Any] | None:
+    if not wt_dir or not os.path.isdir(wt_dir) or not is_git_repo(wt_dir):
+        return None
+    branch = _git_current_branch(wt_dir)
+    head_commit = _git_rev_parse_head(wt_dir)
+    ahead_commits = 0
+    if base_commit:
+        ahead_res = _run_git(["rev-list", "--count", f"{base_commit}..HEAD"], wt_dir, timeout=4)
+        if ahead_res is not None and ahead_res.returncode == 0:
+            try:
+                ahead_commits = int(ahead_res.stdout.strip() or "0")
+            except ValueError:
+                ahead_commits = 0
+
+    status_res = _run_git(["status", "--porcelain"], wt_dir, timeout=4)
+    status_lines = [ln for ln in (status_res.stdout if status_res else "").splitlines() if ln.strip()]
+    dirty = len(status_lines) > 0
+    untracked_count = sum(1 for ln in status_lines if ln.startswith("??"))
+
+    diff_ref = base_commit if base_commit else ("HEAD" if head_commit else "")
+    numstat_args = ["diff", "--numstat", diff_ref] if diff_ref else ["diff", "--numstat"]
+    ns_res = _run_git(numstat_args, wt_dir, timeout=5)
+    changed_files: list[str] = []
+    insertions = 0
+    deletions = 0
+    if ns_res is not None and ns_res.returncode == 0:
+        for line in ns_res.stdout.splitlines():
+            parts = line.split("\t", 2)
+            if len(parts) != 3:
+                continue
+            add_s, del_s, fname = parts
+            if add_s.isdigit():
+                insertions += int(add_s)
+            if del_s.isdigit():
+                deletions += int(del_s)
+            changed_files.append(fname)
+
+    return {
+        "branch": branch,
+        "head_commit": head_commit,
+        "base_commit": base_commit,
+        "ahead_commits": ahead_commits,
+        "dirty": dirty,
+        "files_changed": len(changed_files),
+        "insertions": insertions,
+        "deletions": deletions,
+        "changed_files": changed_files[:30],
+        "untracked_count": untracked_count,
+    }
+
+
 class SessionFileLock:
     """Cross-process + intra-thread file lock using fcntl.flock + local mutex."""
 
@@ -380,6 +510,7 @@ class WorkerRegistry:
         self._workers: dict[str, dict[str, Any]] = {}
         self._turn_events: dict[str, threading.Event] = {}
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
+        self._fallback_hooks: dict[str, tuple[Callable[[str, str, list[str]], dict[str, Any] | None], int]] = {}
         self._stop_event = threading.Event()
         self._last_gc_at = 0.0
         self._last_api_check_at: dict[str, float] = {}
@@ -571,6 +702,9 @@ class WorkerRegistry:
         lineage: str = "",
         lightweight: bool = False,
         on_registered: Callable[[str], None] | None = None,
+        auto_fallback: bool = False,
+        fallback_selector: Callable[[str, str, list[str]], dict[str, Any] | None] | None = None,
+        max_fallback_retries: int = 2,
     ) -> dict[str, Any]:
         lc = self._lifecycle_cfg()
         if inactivity_timeout_seconds is None:
@@ -593,30 +727,15 @@ class WorkerRegistry:
             )
 
         # Git check & worktree flags on Turn 1
-        actual_args = list(cli_args)
+        base_commit = ""
         if worktree:
-            git_chk = subprocess.run(
-                ["git", "-C", work_dir, "rev-parse", "--is-inside-work-tree"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if git_chk.returncode != 0 or git_chk.stdout.strip() != "true":
+            if not is_git_repo(work_dir):
                 raise WorkerExecutionError(
                     f"`worktree=true` requires a Git repository directory, but '{work_dir}' is not inside a git work tree.",
                     {"code": "not_git_repo", "directory": work_dir},
                 )
-            if worktree_name:
-                if not WORKTREE_NAME_RE.fullmatch(worktree_name):
-                    raise WorkerExecutionError(
-                        f"Invalid `worktree_name` '{worktree_name}'. Must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}$.",
-                        {"code": "invalid_args"},
-                    )
-                # Insert --worktree=<name> right after "run"
-                actual_args = [actual_args[0], f"--worktree={worktree_name}", *actual_args[1:]]
-            else:
-                actual_args = [actual_args[0], "--worktree", *actual_args[1:]]
+            base_commit = _git_rev_parse_head(work_dir)
+        actual_args = _with_worktree_cli_args(cli_args, worktree, worktree_name)
 
         wid = f"wrk_{secrets.token_hex(8)}"
         stdout_path = self._safe_worker_path(wid, ".stdout.ndjson")
@@ -640,7 +759,13 @@ class WorkerRegistry:
             "worktree": bool(worktree),
             "worktree_name": worktree_name or "",
             "worktree_directory": "",
+            "worktree_branch": "",
             "worktree_unresolved": False,
+            "worktree_cleaned_up": False,
+            "base_commit": base_commit,
+            "git_summary": None,
+            "auto_fallback": bool(auto_fallback),
+            "fallback_history": [],
             "session_id": None if fork else session_id,
             "parent_session_id": session_id if fork else None,
             "thinking": bool(thinking),
@@ -680,6 +805,8 @@ class WorkerRegistry:
         with self._lock:
             self._workers[wid] = rec
             self._turn_events[wid] = ev
+            if auto_fallback and run_in_background and fallback_selector is not None:
+                self._fallback_hooks[wid] = (fallback_selector, max(0, int(max_fallback_retries)))
             self._persist_record(rec)
         if on_registered is not None:
             on_registered(wid)
@@ -697,6 +824,7 @@ class WorkerRegistry:
             with self._lock:
                 self._workers.pop(wid, None)
                 self._turn_events.pop(wid, None)
+                self._fallback_hooks.pop(wid, None)
             for p in (stdout_path, stderr_path, self._safe_worker_path(wid, ".json")):
                 try:
                     os.remove(p)
@@ -893,22 +1021,56 @@ class WorkerRegistry:
             finally:
                 SessionFileLock.release(flock_handle)
 
-            # Resolve worktree directory if needed and session_id was captured
+            # Resolve worktree directory & branch if needed
+            need_wt = False
             sid_for_wt: str | None = None
+            wt_name = ""
+            base_dir = ""
+            existing_wt_dir = ""
+            existing_wt_branch = ""
             with self._lock:
                 r = self._workers.get(wid)
-                if r and r.get("worktree") and not r.get("worktree_directory") and r.get("session_id"):
-                    sid_for_wt = r["session_id"]
-            if sid_for_wt:
-                info = self._fetch_session_info_api(sid_for_wt)
-                loc_dir = ((info or {}).get("location") or {}).get("directory")
-                if isinstance(loc_dir, str) and loc_dir and os.path.isdir(loc_dir):
-                    with self._lock:
-                        if wid in self._workers:
-                            self._workers[wid]["worktree_directory"] = loc_dir
+                if r:
+                    need_wt = bool(r.get("worktree") and not r.get("worktree_directory"))
+                    sid_for_wt = r.get("session_id") if need_wt else None
+                    wt_name = str(r.get("worktree_name") or "")
+                    base_dir = str(r.get("directory") or "")
+                    existing_wt_dir = str(r.get("worktree_directory") or "")
+                    existing_wt_branch = str(r.get("worktree_branch") or "")
+
+            resolved_wt_dir = existing_wt_dir
+            if need_wt:
+                loc_dir = ""
+                if sid_for_wt:
+                    info = self._fetch_session_info_api(sid_for_wt)
+                    cand_dir = ((info or {}).get("location") or {}).get("directory")
+                    if isinstance(cand_dir, str) and cand_dir and os.path.isdir(cand_dir):
+                        loc_dir = cand_dir
+                if not loc_dir and wt_name and base_dir:
+                    loc_dir = _resolve_worktree_via_git(base_dir, wt_name)
+                if loc_dir and os.path.isdir(loc_dir):
+                    resolved_wt_dir = loc_dir
+
+            resolved_wt_branch = existing_wt_branch
+            if resolved_wt_dir and not resolved_wt_branch and os.path.isdir(resolved_wt_dir):
+                resolved_wt_branch = _git_current_branch(resolved_wt_dir)
+
+            if resolved_wt_dir or resolved_wt_branch:
+                with self._lock:
+                    r = self._workers.get(wid)
+                    if r is not None:
+                        if resolved_wt_dir and not r.get("worktree_directory"):
+                            r["worktree_directory"] = resolved_wt_dir
+                        if resolved_wt_branch and not r.get("worktree_branch"):
+                            r["worktree_branch"] = resolved_wt_branch
 
             # Re-read full stdout & stderr spool cleanly to compute exact turn outcome
             parsed_snapshot = self._parse_worker_spool(wid)
+            fallback_ctx: dict[str, Any] | None = None
+            need_git_summary_dir = ""
+            need_git_base_commit = ""
+            cooldown_ctx: dict[str, Any] | None = None
+
             with self._lock:
                 r = self._workers.get(wid)
                 if r is None:
@@ -921,15 +1083,219 @@ class WorkerRegistry:
                 if parsed_snapshot is not None:
                     self._apply_parsed_snapshot(r, parsed_snapshot)
 
-                # Determine terminal state if not already marked by terminate_worker
-                if r.get("termination_reason") in ("cancelled", "timeout", "inactivity_timeout", "wall_timeout"):
-                    r["state"] = "TIMEOUT" if "timeout" in str(r["termination_reason"]) else "INTERRUPTED"
-                elif r.get("termination_reason") == "killed":
+                term = r.get("termination_reason")
+                if term in ("cancelled", "timeout", "inactivity_timeout", "wall_timeout"):
+                    target_state = "TIMEOUT" if "timeout" in str(term) else "INTERRUPTED"
+                elif term == "killed":
+                    target_state = "INTERRUPTED"
+                elif (r["errors"] and not r["text"]) or (rc != 0 and not r["text"]):
+                    target_state = "FAILED"
+                else:
+                    target_state = "DONE"
+
+                hook = self._fallback_hooks.get(wid)
+                if (
+                    target_state == "FAILED"
+                    and not term
+                    and int(r.get("turn_count", 1)) == 1
+                    and r.get("is_background")
+                    and r.get("auto_fallback")
+                    and hook is not None
+                ):
+                    fb_selector, max_retries = hook
+                    hist = list(r.get("fallback_history") or [])
+                    if len(hist) < max_retries:
+                        fallback_ctx = {
+                            "selector": fb_selector,
+                            "old_model": r["model"],
+                            "old_provider": r["provider_id"],
+                            "dur_ms": int(((r["finished_at"] or time.time()) - r["started_at"]) * 1000),
+                            "stderr_path": r["stderr_path"],
+                            "work_dir": r["directory"],
+                            "parsed": {
+                                "tokens": dict(r["tokens"]),
+                                "text": r["text"],
+                                "tools_used": list(r["tools_used"]),
+                                "errors": list(r["errors"]),
+                                "non_json": r["non_json"],
+                            },
+                            "tried_base": [
+                                str(h.get("model") or "").split("#", 1)[0] for h in hist if h.get("model")
+                            ] + [str(r["model"]).split("#", 1)[0]],
+                        }
+
+                if fallback_ctx is None:
+                    if target_state == "DONE":
+                        wt_dir_now = str(r.get("worktree_directory") or "")
+                        if wt_dir_now and os.path.isdir(wt_dir_now):
+                            need_git_summary_dir = wt_dir_now
+                            need_git_base_commit = str(r.get("base_commit") or "")
+                    elif target_state == "FAILED" and self._cooldown_recorder is not None:
+                        cooldown_ctx = {
+                            "model": r["model"],
+                            "provider_id": r["provider_id"],
+                            "stderr_path": r["stderr_path"],
+                            "dur_ms": int(((r["finished_at"] or time.time()) - r["started_at"]) * 1000),
+                            "parsed": {
+                                "tokens": dict(r["tokens"]),
+                                "text": r["text"],
+                                "tools_used": list(r["tools_used"]),
+                                "errors": list(r["errors"]),
+                                "non_json": r["non_json"],
+                            },
+                        }
+
+            # Handle background 0-token auto-fallback strictly outside self._lock
+            if fallback_ctx is not None:
+                err_text = ""
+                try:
+                    with open(fallback_ctx["stderr_path"], "r", encoding="utf-8", errors="replace") as efh:
+                        err_text = efh.read()
+                except OSError:
+                    pass
+                cls = classify_failure(
+                    fallback_ctx["parsed"], err_text, rc, fallback_ctx["dur_ms"]
+                )
+                if cls.get("retryable"):
+                    if self._cooldown_recorder is not None:
+                        self._cooldown_recorder(
+                            fallback_ctx["old_model"],
+                            fallback_ctx["old_provider"],
+                            {
+                                "parsed": fallback_ctx["parsed"],
+                                "stderr": err_text,
+                                "returncode": rc,
+                                "duration_ms": fallback_ctx["dur_ms"],
+                            },
+                        )
+                    next_plan: dict[str, Any] | None = None
+                    try:
+                        next_plan = fallback_ctx["selector"](
+                            fallback_ctx["old_model"],
+                            cls["error_class"],
+                            fallback_ctx["tried_base"],
+                        )
+                    except Exception as exc:
+                        self._log("WARN", f"Background fallback selector failed for {wid}: {exc}")
+                        next_plan = None
+
+                    if isinstance(next_plan, dict) and next_plan.get("cli_args"):
+                        aborted = False
+                        fb_work_dir = fallback_ctx["work_dir"]
+                        fb_cli_args = list(next_plan["cli_args"])
+                        with self._lock:
+                            r = self._workers.get(wid)
+                            if r is None:
+                                return
+                            if r.get("termination_reason"):
+                                aborted = True
+                            else:
+                                wt_existing = str(r.get("worktree_directory") or "")
+                                if wt_existing and os.path.isdir(wt_existing):
+                                    fb_work_dir = wt_existing
+                                elif r.get("worktree"):
+                                    fb_cli_args = _with_worktree_cli_args(
+                                        fb_cli_args, True, str(r.get("worktree_name") or "") or None
+                                    )
+                                r.setdefault("fallback_history", []).append(
+                                    {
+                                        "attempt": len(r.get("fallback_history") or []) + 1,
+                                        "model": fallback_ctx["old_model"],
+                                        "provider_id": fallback_ctx["old_provider"],
+                                        "error_class": cls["error_class"],
+                                        "at": time.time(),
+                                    }
+                                )
+                                r["model"] = next_plan["model"]
+                                r["provider_id"] = next_plan["provider_id"]
+                                r["lineage"] = next_plan.get("lineage", "")
+                                r["lightweight"] = bool(next_plan.get("lightweight", False))
+                                r["session_id"] = None
+                                r["errors"] = []
+                                r["non_json"] = ""
+                                r["text"] = ""
+                                r["reasoning"] = ""
+                                r["tools_used"] = []
+                                r["finish_reasons"] = []
+                                r["tokens"] = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+                                r["cost"] = 0.0
+                                r["stdout_bytes"] = 0
+                                r["stderr_bytes"] = 0
+                                r["truncated"] = False
+                                r["returncode"] = None
+                                r["finished_at"] = None
+                                now_retry = time.time()
+                                r["last_activity_at"] = now_retry
+                                r["wall_deadline_at"] = now_retry + int(r.get("wall_timeout_seconds") or 1800)
+                                r["state"] = "RUNNING"
+                                r["stalled"] = False
+                                self._persist_record(r)
+                        if not aborted:
+                            try:
+                                self._launch_turn(
+                                    wid=wid,
+                                    cli_args=fb_cli_args,
+                                    work_dir=fb_work_dir,
+                                    session_id_for_lock=None,
+                                    cancel_event=None,
+                                    append_spool=False,
+                                )
+                                return
+                            except Exception as exc:
+                                with self._lock:
+                                    r = self._workers.get(wid)
+                                    if r is not None:
+                                        r["errors"].append({"type": "fallback_launch_error", "message": str(exc)})
+                else:
+                    if self._cooldown_recorder is not None:
+                        cooldown_ctx = {
+                            "model": fallback_ctx["old_model"],
+                            "provider_id": fallback_ctx["old_provider"],
+                            "stderr_path": fallback_ctx["stderr_path"],
+                            "dur_ms": fallback_ctx["dur_ms"],
+                            "parsed": fallback_ctx["parsed"],
+                        }
+
+            computed_git_summary: dict[str, Any] | None = None
+            if need_git_summary_dir:
+                computed_git_summary = _compute_git_summary(need_git_summary_dir, need_git_base_commit)
+
+            if cooldown_ctx is not None and self._cooldown_recorder is not None:
+                err_text_final = ""
+                try:
+                    with open(cooldown_ctx["stderr_path"], "r", encoding="utf-8", errors="replace") as efh:
+                        err_text_final = efh.read()
+                except OSError:
+                    pass
+                self._cooldown_recorder(
+                    cooldown_ctx["model"],
+                    cooldown_ctx["provider_id"],
+                    {
+                        "parsed": cooldown_ctx["parsed"],
+                        "stderr": err_text_final,
+                        "returncode": rc,
+                        "duration_ms": cooldown_ctx["dur_ms"],
+                    },
+                )
+
+            with self._lock:
+                r = self._workers.get(wid)
+                if r is None:
+                    return
+                term_final = r.get("termination_reason")
+                if term_final in ("cancelled", "timeout", "inactivity_timeout", "wall_timeout"):
+                    r["state"] = "TIMEOUT" if "timeout" in str(term_final) else "INTERRUPTED"
+                elif term_final == "killed":
                     r["state"] = "INTERRUPTED"
                 elif (r["errors"] and not r["text"]) or (rc != 0 and not r["text"]):
                     r["state"] = "FAILED"
                 else:
                     r["state"] = "DONE"
+
+                if computed_git_summary is not None and r["state"] == "DONE":
+                    r["git_summary"] = computed_git_summary
+                    if computed_git_summary.get("branch") and not r.get("worktree_branch"):
+                        r["worktree_branch"] = computed_git_summary["branch"]
 
                 if r["worktree"] and not r["worktree_directory"] and r["state"] == "DONE":
                     r["worktree_unresolved"] = True
@@ -937,36 +1303,11 @@ class WorkerRegistry:
                 if r["state"] != "DONE" and r.get("queued_prompts"):
                     r["queue_state"] = "BLOCKED"
 
+                self._fallback_hooks.pop(wid, None)
                 self._persist_record(r)
                 ev_local = self._turn_events.get(wid)
                 if ev_local is not None:
                     ev_local.set()
-
-                # Trigger runtime cooldown callback on immediate 0-token errors
-                if self._cooldown_recorder is not None and r["state"] == "FAILED":
-                    dur_ms = int(((r["finished_at"] or time.time()) - r["started_at"]) * 1000)
-                    err_text = ""
-                    try:
-                        with open(r["stderr_path"], "r", encoding="utf-8", errors="replace") as efh:
-                            err_text = efh.read()
-                    except OSError:
-                        pass
-                    self._cooldown_recorder(
-                        r["model"],
-                        r["provider_id"],
-                        {
-                            "parsed": {
-                                "tokens": r["tokens"],
-                                "text": r["text"],
-                                "tools_used": r["tools_used"],
-                                "errors": r["errors"],
-                                "non_json": r["non_json"],
-                            },
-                            "stderr": err_text,
-                            "returncode": rc,
-                            "duration_ms": dur_ms,
-                        },
-                    )
 
         threading.Thread(target=_wait_turn, name=f"opencode-wait-{wid}", daemon=True).start()
 
@@ -1249,12 +1590,159 @@ class WorkerRegistry:
                 rec["pid"] = None
                 rec["proc_starttime"] = None
             rec["cancel_confirmed"] = cancel_confirmed
+            self._fallback_hooks.pop(wid, None)
             self._persist_record(rec)
             ev = self._turn_events.get(wid)
             if ev is not None:
                 ev.set()
 
         return self.get_worker_snapshot(wid)
+
+    def get_worker_diff(self, worker_id: str, max_chars: int = 12000) -> dict[str, Any]:
+        """Inspect git stat, commits, untracked files, and bounded patch for a worker."""
+        wid = validate_worker_id(worker_id)
+        clamped_max = max(500, min(60000, int(max_chars)))
+        snap = self.get_worker_snapshot(wid)
+        target_dir = snap.get("worktree_directory") or snap["directory"]
+        if not target_dir or not os.path.isdir(target_dir) or not is_git_repo(target_dir):
+            raise WorkerExecutionError(
+                f"Worker '{wid}' directory '{target_dir}' is not an accessible git repository.",
+                {"code": "not_git_repo", "worker_id": wid, "directory": target_dir},
+            )
+
+        base_commit = str(snap.get("base_commit") or "")
+        head_commit = _git_rev_parse_head(target_dir)
+        diff_ref = base_commit if base_commit else ("HEAD" if head_commit else "")
+
+        summary = _compute_git_summary(target_dir, base_commit)
+        stat_proc = _run_git(["diff", "--stat", diff_ref] if diff_ref else ["diff", "--stat"], target_dir, timeout=5)
+        patch_proc = _run_git(["diff", diff_ref] if diff_ref else ["diff"], target_dir, timeout=8)
+
+        commits: list[str] = []
+        if base_commit:
+            log_proc = _run_git(["log", "--oneline", f"{base_commit}..HEAD", "-n", "30"], target_dir, timeout=5)
+            if log_proc is not None and log_proc.returncode == 0:
+                commits = [redact_secrets(ln) for ln in log_proc.stdout.splitlines() if ln.strip()]
+
+        untracked_proc = _run_git(["ls-files", "--others", "--exclude-standard"], target_dir, timeout=5)
+        untracked_all = [
+            redact_secrets(ln)
+            for ln in (untracked_proc.stdout if untracked_proc and untracked_proc.returncode == 0 else "").splitlines()
+            if ln.strip()
+        ]
+
+        raw_patch = redact_secrets(patch_proc.stdout if patch_proc and patch_proc.returncode == 0 else "")
+        patch_truncated = len(raw_patch) > clamped_max
+        patch = raw_patch[:clamped_max] if patch_truncated else raw_patch
+        wt_branch = (summary or {}).get("branch") or snap.get("worktree_branch") or ""
+
+        if summary is not None:
+            with self._lock:
+                rec = self._workers.get(wid)
+                if rec is not None:
+                    rec["git_summary"] = summary
+                    if wt_branch and not rec.get("worktree_branch"):
+                        rec["worktree_branch"] = wt_branch
+                    self._persist_record(rec)
+
+        return {
+            "worker_id": wid,
+            "state": snap["state"],
+            "model": snap["model"],
+            "directory": target_dir,
+            "base_commit": base_commit,
+            "worktree_branch": wt_branch,
+            "git_summary": summary,
+            "stat": redact_secrets((stat_proc.stdout if stat_proc and stat_proc.returncode == 0 else "").strip()),
+            "commits": commits,
+            "untracked_files": untracked_all[:100],
+            "untracked_truncated": len(untracked_all) > 100,
+            "patch": patch,
+            "patch_truncated": patch_truncated,
+            "patch_total_chars": len(raw_patch),
+        }
+
+    def cleanup_worker_worktree(
+        self, worker_id: str, force: bool = False, delete_branch: bool = True
+    ) -> dict[str, Any]:
+        """Safely remove a completed worker's isolated git worktree (and optionally its branch)."""
+        wid = validate_worker_id(worker_id)
+        with self._lock:
+            rec = self._workers.get(wid)
+            if rec is None:
+                raise WorkerExecutionError(f"Worker '{wid}' not found.", {"code": "not_found", "worker_id": wid})
+            if rec.get("state") == "RUNNING":
+                raise WorkerExecutionError(
+                    f"Cannot clean up worktree while worker '{wid}' is RUNNING.",
+                    {"code": "worker_running", "worker_id": wid},
+                )
+            if not rec.get("worktree") or not rec.get("worktree_directory"):
+                raise WorkerExecutionError(
+                    f"Worker '{wid}' has no resolved worktree to clean up.",
+                    {"code": "no_worktree", "worker_id": wid},
+                )
+            base_dir = str(rec["directory"])
+            wt_dir = str(rec["worktree_directory"])
+            wt_branch = str(rec.get("worktree_branch") or "")
+
+        if os.path.realpath(wt_dir) == os.path.realpath(base_dir):
+            raise WorkerExecutionError(
+                f"Refusing to clean up base repository directory '{base_dir}' for worker '{wid}'.",
+                {"code": "invalid_worktree", "worker_id": wid, "directory": wt_dir},
+            )
+
+        removed_worktree = False
+        if os.path.isdir(wt_dir):
+            if not force:
+                st_res = _run_git(["status", "--porcelain"], wt_dir, timeout=4)
+                if st_res is not None and st_res.returncode == 0 and st_res.stdout.strip():
+                    raise WorkerExecutionError(
+                        f"Worktree '{wt_dir}' has uncommitted changes. Merge/commit first or pass `force=true`.",
+                        {"code": "worktree_dirty", "worker_id": wid, "worktree_directory": wt_dir},
+                    )
+            rm_args = ["worktree", "remove"]
+            if force:
+                rm_args.append("--force")
+            rm_args.append(wt_dir)
+            rm_res = _run_git(rm_args, base_dir, timeout=10)
+            if rm_res is None or rm_res.returncode != 0:
+                detail = (rm_res.stderr if rm_res else "git unavailable").strip()
+                raise WorkerExecutionError(
+                    f"Failed to remove worktree '{wt_dir}': {detail}",
+                    {"code": "worktree_remove_failed", "worker_id": wid, "worktree_directory": wt_dir},
+                )
+            removed_worktree = True
+        else:
+            _run_git(["worktree", "prune"], base_dir, timeout=5)
+
+        branch_deleted = False
+        branch_warning = ""
+        if delete_branch and wt_branch and wt_branch not in ("HEAD", "main", "master"):
+            chk_ref = _run_git(["show-ref", "--verify", "--quiet", f"refs/heads/{wt_branch}"], base_dir, timeout=4)
+            if chk_ref is not None and chk_ref.returncode == 0:
+                br_res = _run_git(["branch", "-D" if force else "-d", wt_branch], base_dir, timeout=5)
+                if br_res is not None and br_res.returncode == 0:
+                    branch_deleted = True
+                else:
+                    msg = (br_res.stderr if br_res else "").strip()
+                    branch_warning = f"Branch '{wt_branch}' kept ({msg or 'unmerged; pass force=true to delete'})."
+
+        with self._lock:
+            rec = self._workers.get(wid)
+            if rec is not None:
+                rec["worktree_cleaned_up"] = True
+                self._persist_record(rec)
+
+        return {
+            "worker_id": wid,
+            "worktree_directory": wt_dir,
+            "worktree_branch": wt_branch,
+            "worktree_removed": removed_worktree,
+            "already_absent": not removed_worktree,
+            "branch_deleted": branch_deleted,
+            "branch_warning": branch_warning,
+            "worktree_cleaned_up": True,
+        }
 
     def _reaper_loop(self) -> None:
         while not self._stop_event.wait(timeout=0.75):
@@ -1387,6 +1875,7 @@ class WorkerRegistry:
             for wid in to_remove:
                 self._workers.pop(wid, None)
                 self._turn_events.pop(wid, None)
+                self._fallback_hooks.pop(wid, None)
         for wid in to_remove:
             for suffix in (".json", ".stdout.ndjson", ".stderr.log"):
                 try:

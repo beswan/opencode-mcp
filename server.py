@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight, robust Stdio MCP server (v0.5.0) wrapping the local OpenCode CLI."""
+"""Lightweight, robust Stdio MCP server (v0.6.0) wrapping the local OpenCode CLI."""
 
 from __future__ import annotations
 
@@ -39,6 +39,8 @@ from policy import (
     PolicyStore,
     RuntimeCooldownStore,
     UsageAdapter,
+    VALID_TIERS,
+    active_provider_discounts,
     classify_failure,
 )
 from workers import (
@@ -47,6 +49,7 @@ from workers import (
     WorkerExecutionError,
     WorkerRegistry,
     format_error_message,
+    is_git_repo,
     parse_run_events,
     redact_deep,
     redact_secrets,
@@ -56,17 +59,18 @@ from workers import (
 )
 
 SERVER_NAME = "opencode-mcp"
-SERVER_VERSION = "v0.5.0"
+SERVER_VERSION = "v0.6.0"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 PREFERRED_DEFAULT_MODELS = (
+    "zai-coding-plan/glm-5.4",
     "alibaba-token-plan/qwen4-max",
     "alibaba-token-plan/qwen3.8-max",
     "alibaba-token-plan/kimi-k2.7-code",
     "opencode-go/gpt-6-luna",
 )
-PROVIDER_PRIORITY = ("alibaba-token-plan", "opencode-go", "deepseek")
+PROVIDER_PRIORITY = ("zai-coding-plan", "alibaba-token-plan", "opencode-go", "deepseek")
 VALID_AGENTS = ("build", "plan", "explore", "general")
 VALID_ROLES = (
     "coding",
@@ -589,8 +593,63 @@ def _as_bool_strict(val: Any, name: str) -> bool:
     return val
 
 
+def _format_git_summary_brief(snap: dict[str, Any]) -> str:
+    gs = snap.get("git_summary")
+    branch = (gs.get("branch") if isinstance(gs, dict) else None) or snap.get("worktree_branch") or ""
+    if isinstance(gs, dict):
+        parts = [f"branch={branch or '-'}", f"files={gs.get('files_changed', 0)} (+{gs.get('insertions', 0)}/-{gs.get('deletions', 0)})"]
+        if gs.get("ahead_commits"):
+            parts.append(f"ahead={gs['ahead_commits']}")
+        if gs.get("dirty"):
+            parts.append("dirty=true")
+        if gs.get("untracked_count"):
+            parts.append(f"untracked={gs['untracked_count']}")
+        return ", ".join(parts)
+    if branch:
+        return f"branch={branch}"
+    return ""
+
+
+def _compact_worker_summary_lines(w: dict[str, Any]) -> list[str]:
+    tok = w.get("tokens") or {}
+    dur_s = float(w.get("duration_ms") or 0) / 1000.0
+    line1 = (
+        f"- {w['worker_id']} | state={w['state']} | model={w['model']} | "
+        f"session={w.get('session_id') or '-'} | dur={dur_s:.1f}s | "
+        f"tok=in:{tok.get('input', 0)}/out:{tok.get('output', 0)}"
+    )
+    out = [line1]
+    meta_parts: list[str] = []
+    if w.get("worktree_directory"):
+        meta_parts.append(f"wt={w['worktree_directory']}")
+    git_brief = _format_git_summary_brief(w)
+    if git_brief:
+        meta_parts.append(git_brief)
+    fb = w.get("fallback_history") or []
+    if fb:
+        meta_parts.append(f"fallbacks={len(fb)}")
+    if w.get("state") == "RUNNING":
+        meta_parts.append(f"silent={w.get('silent_seconds', 0)}s")
+        if w.get("stalled"):
+            meta_parts.append("stalled=true")
+    if meta_parts:
+        out.append("  " + " | ".join(meta_parts))
+    if w.get("state") in ("FAILED", "TIMEOUT", "INTERRUPTED"):
+        errs = w.get("errors") or []
+        err_snip = ""
+        if errs:
+            err_snip = str(errs[0].get("message") or errs[0].get("type") or "")
+        elif w.get("stderr_tail"):
+            err_snip = str(w["stderr_tail"]).strip()
+        elif w.get("non_json"):
+            err_snip = str(w["non_json"]).strip()
+        if err_snip:
+            out.append(f"  err: {err_snip[:250]}")
+    return out
+
+
 class ToolHandlers:
-    """Implements the 5 MCP tools exposed by opencode-mcp v0.5.0."""
+    """Implements the 5 MCP tools exposed by opencode-mcp v0.6.0."""
 
     def __init__(
         self,
@@ -683,6 +742,13 @@ class ToolHandlers:
             f"Model: {snap['model']} | Agent: {snap['agent']} | Directory: {eff_dir}",
             f"Duration: {snap['duration_ms'] / 1000:.2f}s | Tokens: in={tok['input']}, out={tok['output']}, reasoning={tok['reasoning']}",
         ]
+        git_brief = _format_git_summary_brief(snap)
+        if git_brief:
+            header_lines.append(f"Git: {git_brief}")
+        fb_hist = snap.get("fallback_history") or []
+        if fb_hist:
+            chain = " -> ".join([str(h.get("model", "?")) for h in fb_hist] + [str(snap["model"])])
+            header_lines.append(f"Auto-Fallback: {len(fb_hist)} retries ({chain})")
         if tools_summary:
             header_lines.append("Tools Used: " + "; ".join(tools_summary[:12]))
             if len(tools_summary) > 12:
@@ -702,6 +768,9 @@ class ToolHandlers:
             "model": snap["model"],
             "agent": snap["agent"],
             "directory": eff_dir,
+            "worktree_branch": snap.get("worktree_branch") or "",
+            "git_summary": snap.get("git_summary"),
+            "fallback_history": fb_hist,
             "duration_ms": snap["duration_ms"],
             "tokens": tok,
             "cost": snap.get("cost", 0.0),
@@ -723,6 +792,9 @@ class ToolHandlers:
             "lineage": selection["lineage"],
             "zdr": selection["zdr"],
             "lightweight": bool(selection.get("lightweight", False)),
+            "tier_requested": selection.get("tier_requested", "auto"),
+            "tier_fallback": bool(selection.get("tier_fallback", False)),
+            "discount_label": selection.get("discount_label", ""),
             "selection_strategy": selection.get("selection_strategy"),
             "selection_probability": selection.get("selection_probability"),
             "diversify_active": bool(selection.get("diversify_active", False)),
@@ -738,12 +810,15 @@ class ToolHandlers:
         eff_dir = snap.get("worktree_directory") or snap["directory"]
         tok = snap.get("tokens") or {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
         status_label = "promoted_to_background" if promoted else snap["state"].lower()
+        fb_hist = snap.get("fallback_history") or []
         header = [
             f"{'[Handover to Background Worker]' if promoted else '[Background Worker Started]'} Worker ID: {snap['worker_id']}",
             f"Session ID: {snap.get('session_id') or '(pending)'} | Status: {snap['state']}",
             f"Model: {snap['model']} | Agent: {snap['agent']} | Directory: {eff_dir}",
-            f"Next Step: Call opencode_workers(action=\"wait\", worker_id=\"{snap['worker_id']}\", wait_seconds=120) to collect the final result.",
+            f"Next Step: Call opencode_workers(action=\"wait\", worker_id=\"{snap['worker_id']}\", wait_seconds=120, compact=true) to collect the final result.",
         ]
+        if fb_hist:
+            header.append(f"Auto-Fallback Retries So Far: {len(fb_hist)}")
         partial = (snap.get("text") or "").strip()
         if partial:
             header.extend(["---", "[Partial Output So Far]", partial[-1500:]])
@@ -753,6 +828,9 @@ class ToolHandlers:
             "model": snap["model"],
             "agent": snap["agent"],
             "directory": eff_dir,
+            "worktree_branch": snap.get("worktree_branch") or "",
+            "git_summary": snap.get("git_summary"),
+            "fallback_history": fb_hist,
             "duration_ms": snap["duration_ms"],
             "tokens": tok,
             "cost": snap.get("cost", 0.0),
@@ -774,6 +852,9 @@ class ToolHandlers:
             "lineage": selection["lineage"],
             "zdr": selection["zdr"],
             "lightweight": bool(selection.get("lightweight", False)),
+            "tier_requested": selection.get("tier_requested", "auto"),
+            "tier_fallback": bool(selection.get("tier_fallback", False)),
+            "discount_label": selection.get("discount_label", ""),
             "selection_strategy": selection.get("selection_strategy"),
             "selection_probability": selection.get("selection_probability"),
             "diversify_active": bool(selection.get("diversify_active", False)),
@@ -906,6 +987,36 @@ class ToolHandlers:
             elif not isinstance(exclude_models, list) or not all(isinstance(x, str) for x in exclude_models):
                 raise OpenCodeExecutionError("`exclude_models` must be an array of strings.", {"code": "invalid_args"})
 
+        tier_arg = args.get("tier")
+        tier_clean: str | None = None
+        if tier_arg is not None:
+            if not isinstance(tier_arg, str) or tier_arg.strip().lower() not in VALID_TIERS:
+                raise OpenCodeExecutionError(
+                    f"Invalid `tier` '{tier_arg}'. Must be one of: {', '.join(VALID_TIERS)}",
+                    {"code": "invalid_args"},
+                )
+            tier_clean = tier_arg.strip().lower()
+
+        provider_arg = args.get("provider")
+        provider_clean: str | None = None
+        if provider_arg is not None:
+            if not isinstance(provider_arg, str) or not provider_arg.strip():
+                raise OpenCodeExecutionError("`provider` must be a non-empty string.", {"code": "invalid_args"})
+            provider_clean = provider_arg.strip()
+
+        exclude_providers = args.get("exclude_providers")
+        if exclude_providers is not None:
+            if isinstance(exclude_providers, str):
+                exclude_providers = [exclude_providers]
+            elif not isinstance(exclude_providers, list) or not all(isinstance(x, str) for x in exclude_providers):
+                raise OpenCodeExecutionError("`exclude_providers` must be an array of strings.", {"code": "invalid_args"})
+
+        allow_shared_working_tree = (
+            _as_bool_strict(args["allow_shared_working_tree"], "allow_shared_working_tree")
+            if ("allow_shared_working_tree" in args and args["allow_shared_working_tree"] is not None)
+            else False
+        )
+
         thinking = bool(args.get("thinking", False))
         archived = bool(args.get("archived", True))
         run_in_background = bool(args.get("run_in_background", False))
@@ -965,10 +1076,17 @@ class ToolHandlers:
                         if not bucket:
                             self._prestart_dir.pop(work_dir, None)
 
+        parallel_build_risk = False
         with self._cohort_lock:
             w_counts = self.workers.active_counts()
             recent_lineage = w_counts.get("recent_author_lineage_by_dir", {}).get(work_dir)
             tot_before, light_before = _cohort_snapshot(w_counts)
+            other_prestart_dir = len(self._prestart_dir.get(work_dir) or {})
+            parallel_build_risk = (
+                bool(group_clean)
+                or int(((w_counts.get("running_by_dir") or {}).get(work_dir) or {}).get("total", 0)) > 0
+                or other_prestart_dir > 0
+            )
             selection = self.policy_router.select(
                 requested_model=args.get("model"),
                 role=role,
@@ -987,6 +1105,9 @@ class ToolHandlers:
                 active_author_lineage=recent_lineage,
                 cohort_total_before=tot_before,
                 cohort_lightweight_before=light_before,
+                tier=tier_clean,
+                provider=provider_clean,
+                exclude_providers=exclude_providers,
                 diversify=diversify,
                 group=group_clean,
                 in_flight=in_flight,
@@ -1005,6 +1126,8 @@ class ToolHandlers:
                 warnings.append(f"Explicit `agent='{agent_explicit}'` took precedence over role '{selection['role']}'.")
             if selection.get("lightweight_fallback"):
                 warnings.append("No eligible lightweight model matched constraints; fell back to standard model pool.")
+            if selection.get("tier_fallback"):
+                warnings.append(f"No model matched requested tier '{selection.get('tier_requested')}'; fell back to eligible pool.")
 
             # Enforce untrusted_context isolation (read-only agent required)
             final_prompt = prompt
@@ -1020,6 +1143,20 @@ class ToolHandlers:
                 final_prompt = f"{prompt.rstrip()}\n\n{_wrap_untrusted(untrusted_context)}"
 
             _check_protected_paths(work_dir, effective_agent, policy_cfg.security.protected_paths)
+
+            if (
+                effective_agent == "build"
+                and not worktree
+                and not allow_shared_working_tree
+                and not (session_id and not fork)
+                and parallel_build_risk
+                and is_git_repo(work_dir)
+            ):
+                raise OpenCodeExecutionError(
+                    "Parallel or grouped `build` workers inside a Git repository require `worktree=true` to prevent collisions. "
+                    "Pass `worktree=true` (and optional `worktree_name`) or `allow_shared_working_tree=true` to override.",
+                    {"code": "worktree_required_for_parallel_build", "directory": work_dir},
+                )
 
             # Inject [Worker Context] header when acting as orchestrated subagent or explicitly requested
             should_inject = args.get("inject_context")
@@ -1084,7 +1221,7 @@ class ToolHandlers:
                         retry_counts = self.workers.active_counts()
                         r_tot, r_light = _cohort_snapshot(retry_counts)
                         last_selection = self.policy_router.select(
-                            requested_model=None if not role else role,
+                            requested_model=None,
                             role=role,
                             style=style,
                             effort=effort,
@@ -1102,6 +1239,9 @@ class ToolHandlers:
                             cohort_total_before=r_tot,
                             cohort_lightweight_before=r_light,
                             force_lightweight=True if selection.get("lightweight_quota_applied") else None,
+                            tier=tier_clean,
+                            provider=provider_clean,
+                            exclude_providers=exclude_providers,
                             diversify=diversify,
                             group=group_clean,
                             in_flight=in_flight,
@@ -1120,6 +1260,63 @@ class ToolHandlers:
 
                 chosen_model = last_selection["model"]
                 tried_models.append(chosen_model)
+
+                bg_fallback_enabled = bool(auto_fallback and run_in_background and not session_id)
+                fb_selector = None
+                if bg_fallback_enabled:
+                    initial_is_light = bool(last_selection.get("lightweight", False))
+
+                    def _bg_fallback_selector(
+                        _failed_model: str, _err_class: str, tried_base_models: list[str]
+                    ) -> dict[str, Any] | None:
+                        with self._cohort_lock:
+                            fb_counts = self.workers.active_counts()
+                            fb_tot, fb_light = _cohort_snapshot(fb_counts)
+                            adj_tot = max(0, fb_tot - 1) if participates_cohort else fb_tot
+                            adj_light = (
+                                max(0, fb_light - (1 if initial_is_light else 0))
+                                if participates_cohort
+                                else fb_light
+                            )
+                            try:
+                                fb_sel = self.policy_router.select(
+                                    requested_model=None,
+                                    role=role,
+                                    style=style,
+                                    effort=effort,
+                                    strict_variant=False,
+                                    agent_explicit=effective_agent,
+                                    prompt=prompt,
+                                    files=resolved_files,
+                                    exclude_family=exclude_family,
+                                    exclude_models=list(exclude_models or []) + list(tried_base_models),
+                                    zdr_only=zdr_only,
+                                    allow_payg=allow_payg,
+                                    active_provider_counts=fb_counts.get("by_provider", {}),
+                                    active_model_counts=fb_counts.get("by_model", {}),
+                                    active_author_lineage=fb_counts.get("recent_author_lineage_by_dir", {}).get(work_dir),
+                                    cohort_total_before=adj_tot,
+                                    cohort_lightweight_before=adj_light,
+                                    force_lightweight=True if selection.get("lightweight_quota_applied") else None,
+                                    tier=tier_clean,
+                                    provider=provider_clean,
+                                    exclude_providers=exclude_providers,
+                                    diversify=diversify,
+                                    group=group_clean,
+                                    in_flight=None,
+                                )
+                            except PolicyError:
+                                return None
+                            return {
+                                "model": fb_sel["model"],
+                                "provider_id": fb_sel["provider_id"],
+                                "lineage": fb_sel["lineage"],
+                                "lightweight": bool(fb_sel.get("lightweight", False)),
+                                "cli_args": _build_cli_args(fb_sel["model"]),
+                            }
+
+                    fb_selector = _bg_fallback_selector
+
                 outcome = self.workers.start_worker(
                     cli_args=_build_cli_args(chosen_model),
                     work_dir=work_dir,
@@ -1143,6 +1340,8 @@ class ToolHandlers:
                     thinking=thinking,
                     in_flight=in_flight,
                     rpc_handover_override=rpc_override,
+                    auto_fallback=bg_fallback_enabled,
+                    fallback_selector=fb_selector,
                 )
 
                 mode = outcome["mode"]
@@ -1184,12 +1383,22 @@ class ToolHandlers:
 
     def handle_opencode_workers(self, args: dict[str, Any], in_flight: InFlightRequest) -> dict[str, Any]:
         action = args.get("action")
-        if action not in ("status", "wait", "list", "send", "interrupt", "kill"):
+        if action not in ("status", "wait", "list", "send", "interrupt", "kill", "diff", "cleanup"):
             raise OpenCodeExecutionError(
-                "`action` must be one of: status, wait, list, send, interrupt, kill",
+                "`action` must be one of: status, wait, list, send, interrupt, kill, diff, cleanup",
                 {"code": "invalid_args"},
             )
         blind = bool(args.get("blind", False))
+        compact = (
+            _as_bool_strict(args["compact"], "compact")
+            if ("compact" in args and args["compact"] is not None)
+            else False
+        )
+        only_completed = (
+            _as_bool_strict(args["only_completed"], "only_completed")
+            if ("only_completed" in args and args["only_completed"] is not None)
+            else False
+        )
         group = args.get("group")
         group_clean = group.strip() if isinstance(group, str) and group.strip() else None
 
@@ -1197,9 +1406,12 @@ class ToolHandlers:
             items = self.workers.list_workers(group=group_clean, blind=blind)
             lines = [f"Workers ({len(items)}):"]
             for w in items[:30]:
-                lines.append(
-                    f"- {w['worker_id']} | state={w['state']} | model={w['model']} | session={w.get('session_id') or '-'} | silent={w.get('silent_seconds', 0)}s | stalled={w.get('stalled', False)}"
-                )
+                if compact:
+                    lines.extend(_compact_worker_summary_lines(w))
+                else:
+                    lines.append(
+                        f"- {w['worker_id']} | state={w['state']} | model={w['model']} | session={w.get('session_id') or '-'} | silent={w.get('silent_seconds', 0)}s | stalled={w.get('stalled', False)}"
+                    )
             return {
                 "text": "\n".join(lines),
                 "structured": {"action": "list", "count": len(items), "workers": items},
@@ -1209,15 +1421,43 @@ class ToolHandlers:
             wid = args.get("worker_id")
             if wid:
                 w = self.workers.get_worker_snapshot(str(wid), blind=blind)
+                if compact:
+                    lines = _compact_worker_summary_lines(w)
+                    w_out = dict(w)
+                    w_out.pop("text", None)
+                    w_out.pop("reasoning", None)
+                    return {"text": "\n".join(lines), "structured": {"action": "status", "compact": True, "worker": w_out}}
                 lines = [
                     f"Worker: {w['worker_id']} | State: {w['state']} | Stalled: {w.get('stalled', False)} (silent {w.get('silent_seconds', 0)}s)",
                     f"Model: {w['model']} | Agent: {w['agent']} | Session: {w.get('session_id') or '-'}",
                     f"Duration: {w['duration_ms'] / 1000:.2f}s | Queued Turns: {len(w.get('queued_prompts') or [])} ({w.get('queue_state')})",
                 ]
+                if w.get("worktree_directory") or w.get("worktree_branch"):
+                    lines.append(
+                        f"Worktree: {w.get('worktree_directory') or '-'} | Branch: {w.get('worktree_branch') or '-'}"
+                    )
+                git_brief = _format_git_summary_brief(w)
+                if git_brief:
+                    lines.append(f"Git: {git_brief}")
+                if w.get("fallback_history"):
+                    lines.append(f"Auto-Fallback Retries: {len(w['fallback_history'])}")
                 if w.get("text"):
                     lines.extend(["---", w["text"][-2000:]])
                 return {"text": "\n".join(lines), "structured": {"action": "status", "worker": w}}
             items = self.workers.list_workers(group=group_clean, blind=blind)
+            if compact:
+                lines = []
+                trimmed_items: list[dict[str, Any]] = []
+                for w in items:
+                    lines.extend(_compact_worker_summary_lines(w))
+                    wo = dict(w)
+                    wo.pop("text", None)
+                    wo.pop("reasoning", None)
+                    trimmed_items.append(wo)
+                return {
+                    "text": "\n".join(lines) or "No workers.",
+                    "structured": {"action": "status", "compact": True, "workers": trimmed_items},
+                }
             return {
                 "text": "\n".join(f"- {w['worker_id']} | {w['state']} | {w['model']}" for w in items) or "No workers.",
                 "structured": {"action": "status", "workers": items},
@@ -1245,22 +1485,102 @@ class ToolHandlers:
                 blind=blind,
                 cancel_event=in_flight.cancel_event,
             )
+            terminal_states = ("DONE", "FAILED", "TIMEOUT", "INTERRUPTED", "LOST")
+            all_snaps = res["workers"]
+            total_targets = len(all_snaps)
+            pending_count = sum(
+                1
+                for w in all_snaps
+                if w.get("state") not in terminal_states
+                or (w.get("queued_prompts") and w.get("queue_state") != "BLOCKED")
+            )
+            displayed_raw = (
+                [w for w in all_snaps if w.get("state") in terminal_states] if only_completed else all_snaps
+            )
             lines = [
-                f"Wait Result: completed={res['completed']} | timed_out_waiting={res['timed_out_waiting']} | waited_cap={res['clamped_wait_seconds']}s"
+                f"Wait Result: completed={res['completed']} | timed_out_waiting={res['timed_out_waiting']} | "
+                f"waited_cap={res['clamped_wait_seconds']}s | targets={total_targets} | pending={pending_count}"
             ]
-            for w in res["workers"]:
-                lines.append(f"\n=== {w['worker_id']} ({w['state']}, model={w['model']}, session={w.get('session_id') or '-'}) ===")
-                lines.append(w.get("text") or w.get("non_json") or "(no output)")
+            displayed_out: list[dict[str, Any]] = []
+            for w in displayed_raw:
+                if compact:
+                    lines.extend(_compact_worker_summary_lines(w))
+                    wo = dict(w)
+                    wo.pop("text", None)
+                    wo.pop("reasoning", None)
+                    wo.pop("non_json", None)
+                    displayed_out.append(wo)
+                else:
+                    lines.append(f"\n=== {w['worker_id']} ({w['state']}, model={w['model']}, session={w.get('session_id') or '-'}) ===")
+                    gb = _format_git_summary_brief(w)
+                    if gb:
+                        lines.append(f"[Git: {gb}]")
+                    lines.append(w.get("text") or w.get("non_json") or "(no output)")
+                    displayed_out.append(w)
             return {
                 "text": "\n".join(lines),
-                "structured": {"action": "wait", **res},
+                "structured": {
+                    "action": "wait",
+                    "completed": res["completed"],
+                    "timed_out_waiting": res["timed_out_waiting"],
+                    "clamped_wait_seconds": res["clamped_wait_seconds"],
+                    "total_targets": total_targets,
+                    "pending_count": pending_count,
+                    "compact": compact,
+                    "only_completed": only_completed,
+                    "workers": displayed_out,
+                },
             }
 
-        # Actions requiring single worker_id: send, interrupt, kill
+        # Actions requiring single worker_id: send, interrupt, kill, diff, cleanup
         wid_raw = args.get("worker_id")
         if not isinstance(wid_raw, str) or not wid_raw.strip():
             raise OpenCodeExecutionError(f"`worker_id` is required for action='{action}'.", {"code": "invalid_args"})
         wid = validate_worker_id(wid_raw)
+
+        if action == "diff":
+            max_chars = max(500, min(60000, _as_int_strict(args.get("max_chars", 12000), "max_chars")))
+            diff_res = self.workers.get_worker_diff(wid, max_chars=max_chars)
+            gs = diff_res.get("git_summary") or {}
+            lines = [
+                f"Diff for {wid} (state={diff_res['state']}, model={diff_res['model']})",
+                f"Directory: {diff_res['directory']} | Branch: {diff_res.get('worktree_branch') or '-'} | Base: {diff_res.get('base_commit') or '-'}",
+                f"Summary: files={gs.get('files_changed', 0)} (+{gs.get('insertions', 0)}/-{gs.get('deletions', 0)}), ahead={gs.get('ahead_commits', 0)}, dirty={gs.get('dirty', False)}, untracked={gs.get('untracked_count', 0)}",
+            ]
+            if diff_res.get("commits"):
+                lines.append("Commits:\n" + "\n".join(f"  {c}" for c in diff_res["commits"]))
+            if diff_res.get("stat"):
+                lines.append("Stat:\n" + diff_res["stat"])
+            if diff_res.get("untracked_files"):
+                lines.append("Untracked Files:\n" + "\n".join(f"  {f}" for f in diff_res["untracked_files"]))
+            if diff_res.get("patch"):
+                trunc_note = (
+                    f" (truncated to {len(diff_res['patch'])}/{diff_res['patch_total_chars']} chars)"
+                    if diff_res.get("patch_truncated")
+                    else ""
+                )
+                lines.append(f"Patch{trunc_note}:\n{diff_res['patch']}")
+            return {"text": "\n".join(lines), "structured": {"action": "diff", **diff_res}}
+
+        if action == "cleanup":
+            force = (
+                _as_bool_strict(args["force"], "force")
+                if ("force" in args and args["force"] is not None)
+                else False
+            )
+            delete_branch = (
+                _as_bool_strict(args["delete_branch"], "delete_branch")
+                if ("delete_branch" in args and args["delete_branch"] is not None)
+                else True
+            )
+            clean_res = self.workers.cleanup_worker_worktree(wid, force=force, delete_branch=delete_branch)
+            msg = (
+                f"Cleaned up worktree for {wid}: dir={clean_res['worktree_directory']}, "
+                f"removed={clean_res['worktree_removed']}, branch_deleted={clean_res['branch_deleted']}."
+            )
+            if clean_res.get("branch_warning"):
+                msg += f" Note: {clean_res['branch_warning']}"
+            return {"text": msg, "structured": {"action": "cleanup", **clean_res}}
 
         if action == "send":
             prompt = args.get("prompt")
@@ -1370,6 +1690,12 @@ class ToolHandlers:
             lines.append(
                 f"Artificial Analysis Sync: synced={benchmark_sync['synced_count']}, pool={benchmark_sync['personality_pool_size']}"
             )
+        if info.get("active_discounts"):
+            disc_parts = [
+                f"{pid}={dinfo.get('label')}(+{dinfo.get('max_bonus')})"
+                for pid, dinfo in info["active_discounts"].items()
+            ]
+            lines.append(f"Active Discount Windows: {'; '.join(disc_parts)}")
         if info.get("batch_preview"):
             batch_desc = ", ".join(
                 f"#{b['agent_index']}:{b.get('model', '?')}{'(light)' if b.get('lightweight') else '(heavy)'}"
@@ -1407,7 +1733,8 @@ class ToolHandlers:
                             f"pers(org={ps.get('organization', '-')},trn={ps.get('transparency', '-')},expr={ps.get('expressiveness', '-')},slop={ps.get('slop', '-')},conc={ps.get('conciseness', '-')})"
                         )
                     if details_flag and d["night_discount_active"]:
-                        flags.append("night_discount")
+                        disc_lbl = d.get("discount_label")
+                        flags.append(f"discount({disc_lbl})" if disc_lbl else "night_discount")
                     if d["policy_denied"]:
                         flags.append("DENIED")
                     if d.get("policy_disabled"):
@@ -1432,6 +1759,7 @@ class ToolHandlers:
                 "batch_preview": info.get("batch_preview"),
                 "catalog_source": info["catalog_source"],
                 "go_usage": info["go_usage"],
+                "active_discounts": info.get("active_discounts") or {},
                 "benchmark_sync": benchmark_sync,
                 "aa_benchmarks": self.aa_store.status(),
             },
@@ -1629,6 +1957,8 @@ class ToolHandlers:
         aa_status = self.aa_store.status()
         go_usage = self.usage_adapter.get_go_usage(in_flight=in_flight).to_dict()
         cooldown_snap = self.cooldowns.snapshot()
+        pol_cfg = self._safe_get_policy()
+        active_discounts = active_provider_discounts(pol_cfg) if pol_cfg else {}
 
         lines = [
             f"Server Version: {SERVER_VERSION}",
@@ -1641,6 +1971,11 @@ class ToolHandlers:
             f"AA Benchmarks: {aa_status.get('status')} (models={aa_status.get('models_count')}, updated={aa_status.get('updated_at')})",
             f"Models by Provider: {json.dumps(provider_counts, ensure_ascii=False)}",
             f"OpenCode Go Usage: {json.dumps(go_usage, ensure_ascii=False)}",
+            *(
+                [f"Active Discount Windows: {json.dumps(active_discounts, ensure_ascii=False)}"]
+                if active_discounts
+                else []
+            ),
             "Authenticated Providers:",
             *(f"  - {p}" for p in auth_providers),
         ]
@@ -1668,6 +2003,7 @@ class ToolHandlers:
                 "policy_status": pol_status,
                 "aa_benchmarks": aa_status,
                 "quota_status": {"opencode_go": go_usage},
+                "active_discounts": active_discounts,
                 "cooldown_models": cooldown_snap,
             },
         }
@@ -1796,6 +2132,26 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Optional specific model keys or IDs to exclude from selection.",
                 },
+                "tier": {
+                    "type": "string",
+                    "enum": list(VALID_TIERS),
+                    "default": "auto",
+                    "description": "Coordinator weight-class override: `'heavy'` overrides multi-agent lightweight ratio to pick reasoning/heavy models; `'lightweight'` forces lightweight models; `'auto'` uses policy defaults.",
+                },
+                "provider": {
+                    "type": "string",
+                    "description": "Optional single subscription provider filter (e.g. `zai-coding-plan`, `alibaba-token-plan`, `opencode-go`).",
+                },
+                "exclude_providers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional provider IDs to exclude from model selection.",
+                },
+                "allow_shared_working_tree": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Explicitly allow parallel/grouped `build` workers in a Git repo without `worktree=true` (not recommended).",
+                },
                 "zdr_only": {
                     "type": "boolean",
                     "description": "If true, allow only Zero-Data-Retention models (fail-closed for unlisted models).",
@@ -1808,7 +2164,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "auto_fallback": {
                     "type": "boolean",
                     "default": False,
-                    "description": "If true, retry up to 2 alternative models on immediate 0-token failures within deadline.",
+                    "description": "If true, retry up to 2 alternative models on immediate 0-token failures (works for both sync and `run_in_background=true` workers).",
                 },
                 "untrusted_context": {
                     "type": "string",
@@ -1856,7 +2212,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             "properties": {
                 "provider": {
                     "type": "string",
-                    "description": "Optional provider prefix filter (e.g. `alibaba-token-plan`, `opencode-go`, `deepseek`).",
+                    "description": "Optional provider prefix filter (e.g. `zai-coding-plan`, `alibaba-token-plan`, `opencode-go`, `deepseek`).",
                 },
                 "search": {
                     "type": "string",
@@ -1978,21 +2334,21 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "name": "opencode_workers",
         "title": "Manage Async OpenCode Workers",
         "description": (
-            "Inspect, wait on, send follow-up turns to, or terminate background/promoted OpenCode workers "
-            "(mirrors Antigravity's `manage_subagents` + `send_message`). `wait_seconds` is capped at 120s "
-            "so long-running jobs can be polled safely without hitting the 180s MCP RPC timeout."
+            "Inspect, wait on, send follow-up turns to, inspect git diffs, clean up worktrees, or terminate "
+            "background/promoted OpenCode workers (mirrors Antigravity's `manage_subagents` + `send_message`). "
+            "`wait_seconds` is capped at 120s so long-running jobs can be polled safely without hitting the 180s MCP RPC timeout."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "wait", "list", "send", "interrupt", "kill"],
-                    "description": "Operation: `status`, `wait`, `list`, `send` (queued FIFO follow-up), `interrupt`, or `kill`.",
+                    "enum": ["status", "wait", "list", "send", "interrupt", "kill", "diff", "cleanup"],
+                    "description": "Operation: `status`, `wait`, `list`, `send` (queued FIFO follow-up), `interrupt`, `kill`, `diff` (inspect git stat/patch), or `cleanup` (remove finished worktree/branch).",
                 },
                 "worker_id": {
                     "type": "string",
-                    "description": "Target worker ID (`wrk_...`). Required for `send`, `interrupt`, `kill`, and single-worker `status`/`wait`.",
+                    "description": "Target worker ID (`wrk_...`). Required for `send`, `interrupt`, `kill`, `diff`, `cleanup`, and single-worker `status`/`wait`.",
                 },
                 "worker_ids": {
                     "type": "array",
@@ -2024,6 +2380,33 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "boolean",
                     "default": False,
                     "description": "Display-only anonymization: omits model/session IDs from `status`/`wait`/`list` outputs for blind evaluation.",
+                },
+                "compact": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Return concise summaries without full worker output text for `status`/`wait`/`list` (saves coordinator context).",
+                },
+                "only_completed": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "For `action='wait'`, return only workers in terminal states alongside total/pending counts.",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "minimum": 500,
+                    "maximum": 60000,
+                    "default": 12000,
+                    "description": "Maximum patch characters returned by `action='diff'`.",
+                },
+                "force": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Force removal of dirty worktree or unmerged branch in `action='cleanup'`.",
+                },
+                "delete_branch": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Also delete the worktree branch in `action='cleanup'` (defaults to true; keeps main/master).",
                 },
             },
             "required": ["action"],
@@ -2197,7 +2580,7 @@ class MCPServer:
             return
 
         is_control_call = tool_name in ("opencode_models", "opencode_sessions", "opencode_health") or (
-            tool_name == "opencode_workers" and arguments.get("action") in ("status", "list", "interrupt", "kill")
+            tool_name == "opencode_workers" and arguments.get("action") in ("status", "list", "interrupt", "kill", "diff", "cleanup")
         )
         pool = self._control_executor if is_control_call else self._executor
 
@@ -2277,14 +2660,11 @@ class MCPServer:
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                     "instructions": (
-                        "Local OpenCode CLI agent integration (v0.5.0) with Manager-Discretion scorecard & conditional output diversity. "
-                        "Call `opencode_models` to view active latest-generation models (tier, modalities, AA 8-task & 9-personality scores, and `role_leaders`) "
-                        "and pin a specific `model` on `opencode_run` at your discretion. When `model` is omitted/`auto`, routing is quota-neutral deterministic top-1 "
-                        "specialist selection on convergent tasks and activates score-proportional sampling ONLY when output diversity is needed "
-                        "(`role=review|creative`, `style=critical|creative`, brainstorm/debate/comparison prompts, ensemble group labels, or `diversify=true`), "
-                        "while still enforcing >=50% lightweight models across multi-agent cohorts. "
-                        "Use `opencode_run` for sync/async tasks (long sync runs promote cleanly to background at 160s), `opencode_workers` to wait/send/interrupt/kill workers, "
-                        "`opencode_sessions` to manage sessions, and `opencode_health` for diagnostics. "
+                        "Local OpenCode CLI agent integration (v0.6.0) with Manager-Discretion scorecard, Coordinator controls (`tier`, `provider`, `exclude_providers`), "
+                        "parallel `worktree=true` safety guard, and background `auto_fallback`. Call `opencode_models` to inspect active latest-generation models, "
+                        "AA 8-task & 9-personality scores, `role_leaders`, and active discount windows. Parallel/grouped `build` workers in Git repos require `worktree=true` "
+                        "(or read-only `plan`/`explore`). Prefer `run_in_background=true` + `auto_fallback=true` when orchestrating alongside Antigravity Swarm, then use "
+                        "`opencode_workers` (`status`/`wait` with `compact=true`, `send` to reuse session cache, `diff`, and `cleanup`). "
                         "NEVER set `allow_payg=true` without asking the user first."
                     ),
                 },

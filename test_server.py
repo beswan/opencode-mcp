@@ -404,7 +404,7 @@ class LiveIntegrationTests(unittest.TestCase):
             self.assertFalse(health.get("isError", False), health)
             self.assertIn("alibaba-token-plan", health["structuredContent"]["provider_counts"])
 
-            models = rpc(4, "tools/call", {"name": "opencode_models", "arguments": {"provider": "opencode-go"}})["result"]
+            models = rpc(4, "tools/call", {"name": "opencode_models", "arguments": {"provider": "alibaba-token-plan"}})["result"]
             self.assertFalse(models.get("isError", False), models)
             self.assertGreater(models["structuredContent"]["matching_count"], 0)
 

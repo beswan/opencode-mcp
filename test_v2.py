@@ -176,7 +176,7 @@ class PolicyAndRouterTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
         self.policy_path = os.path.join(self.tmpdir.name, "routing_policy.toml")
-        with open("/home/user/.config/opencode-mcp/routing_policy.toml", "rb") as src:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "routing_policy.example.toml"), "rb") as src:
             self.base_toml = src.read()
         with open(self.policy_path, "wb") as dst:
             dst.write(self.base_toml)
@@ -438,7 +438,7 @@ class AsyncLifecycleAndSecurityTests(unittest.TestCase):
         self.mock_bin = os.path.join(self.tmpdir.name, "mock_opencode.py")
 
         # Write test TOML with default 20s inactivity timeout (specific hang test lowers to 2s)
-        with open("/home/user/.config/opencode-mcp/routing_policy.toml", "r", encoding="utf-8") as fh:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "routing_policy.example.toml"), "r", encoding="utf-8") as fh:
             toml_text = fh.read()
         toml_text = toml_text.replace("inactivity_timeout_seconds = 1200", "inactivity_timeout_seconds = 20")
         toml_text = toml_text.replace("stall_warn_seconds = 300", "stall_warn_seconds = 10")
@@ -742,13 +742,13 @@ class LiveV2IntegrationTests(unittest.TestCase):
 
         try:
             init = rpc(1, "initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "v2-test", "version": "5.0"}})
-            self.assertEqual(init["result"]["serverInfo"]["version"], "v0.5.0")
+            self.assertEqual(init["result"]["serverInfo"]["version"], server.SERVER_VERSION)
             proc.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n").encode("utf-8"))
             proc.stdin.flush()
 
             health = rpc(2, "tools/call", {"name": "opencode_health", "arguments": {}})["result"]
             self.assertFalse(health.get("isError", False), health)
-            self.assertEqual(health["structuredContent"]["server_version"], "v0.5.0")
+            self.assertEqual(health["structuredContent"]["server_version"], server.SERVER_VERSION)
             self.assertEqual(health["structuredContent"]["policy_status"]["status"], "ok")
 
             # Explicit PAYG blocked with confirmation request over live MCP stdio
@@ -760,6 +760,19 @@ class LiveV2IntegrationTests(unittest.TestCase):
             self.assertTrue(payg.get("isError"))
             self.assertEqual(payg["structuredContent"]["code"], "payg_confirmation_required")
             self.assertTrue(payg["structuredContent"]["requires_user_confirmation"])
+
+            go_models_resp = rpc(
+                30,
+                "tools/call",
+                {"name": "opencode_models", "arguments": {"provider": "opencode-go"}},
+            )["result"]
+            go_models = (go_models_resp.get("structuredContent") or {}).get("models") or []
+            go_q = (health["structuredContent"].get("quota_status") or {}).get("opencode_go") or {}
+            go_ok = (
+                "opencode-go/qwen3.8-flash" in go_models
+                and not bool(go_q.get("limited"))
+            )
+            w2_model = "opencode-go/qwen3.8-flash" if go_ok else "alibaba-token-plan/deepseek-v4.1-flash-1017"
 
             # Spawn 2 parallel background fast workers in a group
             w1 = rpc(
@@ -785,7 +798,7 @@ class LiveV2IntegrationTests(unittest.TestCase):
                     "arguments": {
                         "prompt": "Reply with exact word BETA",
                         "role": "fast",
-                        "model": "opencode-go/qwen3.8-flash",
+                        "model": w2_model,
                         "run_in_background": True,
                         "group": "e2e-cmp",
                         "directory": "/home/user/workspace/opencode-mcp",

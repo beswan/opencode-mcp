@@ -1,4 +1,4 @@
-"""Declarative model & subscription policy engine for opencode-mcp v0.5.0.
+"""Declarative model & subscription policy engine for opencode-mcp v0.6.0.
 
 Separates invariant selection principles (code) from human-editable subscription,
 model capability, Artificial Analysis task/personality benchmarks, manager-discretion
@@ -36,6 +36,7 @@ VALID_EFFORTS = ("auto", "none", "low", "medium", "high", "xhigh", "max")
 VALID_STYLES = ("auto", "structured", "concise", "expressive", "critical", "factual", "creative")
 VALID_MODALITIES = ("text", "image", "pdf", "video", "audio")
 VALID_SELECTION_STRATEGIES = ("conditional", "proportional", "deterministic")
+VALID_TIERS = ("auto", "heavy", "lightweight")
 
 _LIGHTWEIGHT_RE = re.compile(
     r"(?:^|[-_.])(flash|mini|nano|lite|haiku|small|luna|air|tiny)(?:$|[-_.0-9])",
@@ -129,6 +130,22 @@ EXTENSION_MODALITY: dict[str, str] = {
 }
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$|^24:00$")
+_DAY_MAP: dict[str, int] = {
+    "mon": 0,
+    "monday": 0,
+    "tue": 1,
+    "tuesday": 1,
+    "wed": 2,
+    "wednesday": 2,
+    "thu": 3,
+    "thursday": 3,
+    "fri": 4,
+    "friday": 4,
+    "sat": 5,
+    "saturday": 5,
+    "sun": 6,
+    "sunday": 6,
+}
 
 
 class OpenCodeExecutionError(RuntimeError):
@@ -150,6 +167,8 @@ class DiscountWindow:
     end_minutes: int
     bonus: int
     models: tuple[str, ...]
+    days: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6)
+    label: str = ""
 
 
 @dataclass(frozen=True)
@@ -334,6 +353,43 @@ def _parse_hhmm(value: str, field_name: str) -> int:
         return 24 * 60
     hh, mm = s.split(":", 1)
     return int(hh) * 60 + int(mm)
+
+
+def _parse_days(raw: Any, field_name: str) -> tuple[int, ...]:
+    if raw is None:
+        return (0, 1, 2, 3, 4, 5, 6)
+    if isinstance(raw, str):
+        items: list[Any] = [raw]
+    elif isinstance(raw, list):
+        if not raw:
+            return (0, 1, 2, 3, 4, 5, 6)
+        items = raw
+    else:
+        raise ValueError(f"{field_name} must be a string or list of days")
+    days_set: list[int] = []
+    for item in items:
+        if isinstance(item, int) and not isinstance(item, bool):
+            if not (0 <= item <= 6):
+                raise ValueError(f"{field_name} integer day out of range 0..6: {item}")
+            val_list = [item]
+        elif isinstance(item, str):
+            tok = item.strip().lower()
+            if tok in ("all", "*"):
+                val_list = [0, 1, 2, 3, 4, 5, 6]
+            elif tok == "weekdays":
+                val_list = [0, 1, 2, 3, 4]
+            elif tok == "weekends":
+                val_list = [5, 6]
+            elif tok in _DAY_MAP:
+                val_list = [_DAY_MAP[tok]]
+            else:
+                raise ValueError(f"{field_name} unknown day token: {item!r}")
+        else:
+            raise ValueError(f"{field_name} invalid day entry: {item!r}")
+        for d in val_list:
+            if d not in days_set:
+                days_set.append(d)
+    return tuple(sorted(days_set))
 
 
 def _as_bool(val: Any, name: str) -> bool:
@@ -526,6 +582,11 @@ def parse_and_validate_policy(raw: dict[str, Any]) -> RoutingPolicyConfig:
                 ZoneInfo(tz_name)
             except ZoneInfoNotFoundError as exc:
                 raise ValueError(f"Invalid timezone {tz_name!r} in providers.{pid}") from exc
+            raw_label = w.get("label", "")
+            if raw_label is None:
+                raw_label = ""
+            if not isinstance(raw_label, str):
+                raise ValueError(f"providers.{pid}.discount_windows[{idx}].label must be a string")
             windows_list.append(
                 DiscountWindow(
                     tz=tz_name,
@@ -533,6 +594,8 @@ def parse_and_validate_policy(raw: dict[str, Any]) -> RoutingPolicyConfig:
                     end_minutes=_parse_hhmm(str(w.get("end", "")), f"providers.{pid}.discount_windows[{idx}].end"),
                     bonus=_as_int(w.get("bonus", 0), f"providers.{pid}.discount_windows[{idx}].bonus", 0, 500),
                     models=_as_str_tuple(w.get("models"), f"providers.{pid}.discount_windows[{idx}].models"),
+                    days=_parse_days(w.get("days"), f"providers.{pid}.discount_windows[{idx}].days"),
+                    label=raw_label.strip(),
                 )
             )
         providers[pid] = ProviderPolicy(
@@ -1320,20 +1383,68 @@ def _piecewise_quota_penalty(u: float) -> int:
     return 180
 
 
-def _night_discount_bonus(model_id: str, model_key: str, prov: ProviderPolicy, now_utc: datetime.datetime) -> int:
-    best = 0
+def _is_discount_window_active(win: DiscountWindow, now_utc: datetime.datetime) -> bool:
+    local_dt = now_utc.astimezone(ZoneInfo(win.tz))
+    cur_min = local_dt.hour * 60 + local_dt.minute
+    wd = local_dt.weekday()
+    if win.start_minutes <= win.end_minutes:
+        return (wd in win.days) and (win.start_minutes <= cur_min < win.end_minutes)
+    prev_wd = (wd - 1) % 7
+    return (
+        (cur_min >= win.start_minutes and wd in win.days)
+        or (cur_min < win.end_minutes and prev_wd in win.days)
+    )
+
+
+def _active_discount_window(
+    model_id: str, model_key: str, prov: ProviderPolicy, now_utc: datetime.datetime
+) -> tuple[int, str]:
+    best_bonus = 0
+    best_label = ""
     for win in prov.discount_windows:
         if not _matches_any_pattern(model_id, model_key, win.models):
             continue
-        local_dt = now_utc.astimezone(ZoneInfo(win.tz))
-        cur_min = local_dt.hour * 60 + local_dt.minute
-        if win.start_minutes <= win.end_minutes:
-            active = win.start_minutes <= cur_min < win.end_minutes
-        else:
-            active = cur_min >= win.start_minutes or cur_min < win.end_minutes
-        if active and win.bonus > best:
-            best = win.bonus
-    return best
+        if _is_discount_window_active(win, now_utc):
+            if win.bonus > best_bonus or (win.bonus == best_bonus and win.label and not best_label):
+                best_bonus = win.bonus
+                best_label = win.label
+    return best_bonus, best_label
+
+
+def _night_discount_bonus(model_id: str, model_key: str, prov: ProviderPolicy, now_utc: datetime.datetime) -> int:
+    bonus, _ = _active_discount_window(model_id, model_key, prov, now_utc)
+    return bonus
+
+
+def active_provider_discounts(
+    policy: RoutingPolicyConfig, now_utc: datetime.datetime | None = None
+) -> dict[str, dict[str, Any]]:
+    now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    out: dict[str, dict[str, Any]] = {}
+    for pid, prov in policy.providers.items():
+        if not prov.enabled or not prov.discount_windows:
+            continue
+        matched: list[dict[str, Any]] = []
+        for win in prov.discount_windows:
+            if _is_discount_window_active(win, now):
+                matched.append(
+                    {
+                        "label": win.label
+                        or f"{win.tz} {win.start_minutes // 60:02d}:{win.start_minutes % 60:02d}-{win.end_minutes // 60:02d}:{win.end_minutes % 60:02d}",
+                        "bonus": win.bonus,
+                        "tz": win.tz,
+                        "models": list(win.models),
+                    }
+                )
+        if matched:
+            best = max(matched, key=lambda w: w["bonus"])
+            out[pid] = {
+                "active": True,
+                "max_bonus": best["bonus"],
+                "label": best["label"],
+                "windows": matched,
+            }
+    return out
 
 
 _ROLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -1670,12 +1781,19 @@ class PolicyRouter:
         now_utc: datetime.datetime,
         include_payg_candidates: bool,
         active_author_lineage: str | None = None,
+        allowed_providers: set[str] | None = None,
+        excluded_providers: set[str] | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
         prov = policy.providers.get(cat.provider_id)
         if not prov or not prov.enabled:
             return None, "PROVIDER_DISABLED"
         if not cat.enabled:
             return None, "MODEL_DISABLED"
+        pid_low = cat.provider_id.lower()
+        if allowed_providers and pid_low not in allowed_providers:
+            return None, "PROVIDER_FILTERED"
+        if excluded_providers and pid_low in excluded_providers:
+            return None, "PROVIDER_EXCLUDED"
 
         prof = policy.models.get(cat.model_key)
         if prof and not prof.enabled:
@@ -1756,7 +1874,7 @@ class PolicyRouter:
 
         matched_tags = len(set(role_pol.prefer_tags) & tags) if role_pol else 0
         tag_pts = matched_tags * policy.defaults.tag_bonus
-        night_pts = _night_discount_bonus(cat.model_id, cat.model_key, prov, now_utc)
+        night_pts, discount_label = _active_discount_window(cat.model_id, cat.model_key, prov, now_utc)
         div_pts = 0
         if role_pol and role_pol.diversity == "cross_provider":
             if active_author_lineage:
@@ -1789,6 +1907,7 @@ class PolicyRouter:
             "base_score": base_score,
             "task_scores": eff_task,
             "personality_scores": eff_pers,
+            "discount_label": discount_label,
             "total_score": total_score,
             "breakdown": {
                 "model": capability_pts,
@@ -1798,6 +1917,7 @@ class PolicyRouter:
                 "provider_priority": prov.priority * 10,
                 "tags": tag_pts,
                 "night_bonus": night_pts,
+                "discount_label": discount_label,
                 "diversity_bonus": div_pts,
                 "active_load_penalty": active_load_penalty,
                 "quota_penalty": weighted_q,
@@ -1888,6 +2008,9 @@ class PolicyRouter:
         cohort_total_before: int = 0,
         cohort_lightweight_before: int = 0,
         force_lightweight: bool | None = None,
+        tier: str | None = None,
+        provider: str | None = None,
+        exclude_providers: list[str] | None = None,
     ) -> dict[str, Any]:
         policy = self.policy_store.get_config()
         now = now_utc or datetime.datetime.now(datetime.timezone.utc)
@@ -1899,6 +2022,17 @@ class PolicyRouter:
         model_counts = active_model_counts or {}
         excluded_lineages = self._normalize_exclusions(exclude_family, policy)
         excluded_models = self._normalize_excluded_models(exclude_models)
+        tier_clean = (tier or "auto").strip().lower() or "auto"
+        if tier_clean not in VALID_TIERS:
+            raise PolicyError(
+                f"Invalid `tier` '{tier}'. Must be one of: {', '.join(VALID_TIERS)}",
+                {"code": "invalid_args"},
+            )
+        provider_clean = (provider or "").strip().lower()
+        allowed_providers = {provider_clean} if provider_clean else None
+        excluded_providers = {
+            p.strip().lower() for p in (exclude_providers or []) if isinstance(p, str) and p.strip()
+        } or None
 
         catalog, catalog_source = self.catalog_adapter.get_catalog(refresh=refresh_catalog, in_flight=in_flight)
         cat_by_key = {c.model_key: c for c in catalog}
@@ -1989,8 +2123,17 @@ class PolicyRouter:
                     prio = -(p.priority if p else -999)
                     return (payg_rank, prio, c.model_key)
 
-                matches.sort(key=_bare_sort_key)
-                return matches[0]
+                filtered_matches = list(matches)
+                if provider_clean:
+                    p_matches = [c for c in filtered_matches if c.provider_id.lower() == provider_clean]
+                    if p_matches:
+                        filtered_matches = p_matches
+                if excluded_providers:
+                    e_matches = [c for c in filtered_matches if c.provider_id.lower() not in excluded_providers]
+                    if e_matches:
+                        filtered_matches = e_matches
+                filtered_matches.sort(key=_bare_sort_key)
+                return filtered_matches[0]
 
             matched_cat: CatalogModel | None = cat_by_key.get(base_req)
             if matched_cat is None and "/" not in base_req:
@@ -2018,6 +2161,21 @@ class PolicyRouter:
                 )
 
             prov = policy.providers.get(matched_cat.provider_id)
+            if provider_clean and matched_cat.provider_id.lower() != provider_clean:
+                raise PolicyError(
+                    f"Requested model '{matched_cat.model_key}' belongs to provider '{matched_cat.provider_id}', which does not match requested provider '{provider_clean}'.",
+                    {
+                        "code": "provider_mismatch",
+                        "model": matched_cat.model_key,
+                        "provider": matched_cat.provider_id,
+                        "requested_provider": provider_clean,
+                    },
+                )
+            if excluded_providers and matched_cat.provider_id.lower() in excluded_providers:
+                raise PolicyError(
+                    f"Provider '{matched_cat.provider_id}' for model '{matched_cat.model_key}' is excluded by `exclude_providers`.",
+                    {"code": "provider_excluded", "model": matched_cat.model_key, "provider": matched_cat.provider_id},
+                )
             if not prov or not prov.enabled:
                 raise PolicyError(
                     f"Provider '{matched_cat.provider_id}' is disabled in routing policy.",
@@ -2092,6 +2250,7 @@ class PolicyRouter:
             aa_entry = self._get_aa_entry(matched_cat.model_key, policy)
             eff_task, eff_pers, _ = self._merged_scores(prof, aa_entry, policy)
             is_light = resolve_is_lightweight(matched_cat.model_key, matched_cat, policy, aa_entry)
+            _, explicit_disc_label = _active_discount_window(matched_cat.model_id, matched_cat.model_key, prov, now)
             return {
                 "model": final_model,
                 "base_model": matched_cat.model_key,
@@ -2100,6 +2259,9 @@ class PolicyRouter:
                 "lineage": lineage,
                 "zdr": eff_zdr,
                 "lightweight": is_light,
+                "tier_requested": tier_clean,
+                "tier_fallback": False,
+                "discount_label": explicit_disc_label,
                 "variant": chosen_var,
                 "variant_status": var_status,
                 "agent": selected_agent,
@@ -2132,10 +2294,13 @@ class PolicyRouter:
             catalog, policy, role_pol, style_pol, go_usage, req_modalities, req_tokens,
             excluded_lineages, excluded_models, eff_zdr_only, allow_payg, active_counts, model_counts, now,
             include_payg=False, active_author_lineage=active_author_lineage,
+            allowed_providers=allowed_providers, excluded_providers=excluded_providers,
         )
 
         static_exclusions = {
             "PROVIDER_DISABLED",
+            "PROVIDER_FILTERED",
+            "PROVIDER_EXCLUDED",
             "MODEL_DISABLED",
             "MODEL_POLICY_DISABLED",
             "MODEL_DENIED",
@@ -2161,6 +2326,7 @@ class PolicyRouter:
                 catalog, policy, role_pol, style_pol, go_usage, req_modalities, req_tokens,
                 excluded_lineages, excluded_models, eff_zdr_only, True, active_counts, model_counts, now,
                 include_payg=True, active_author_lineage=active_author_lineage,
+                allowed_providers=allowed_providers, excluded_providers=excluded_providers,
             )
             if allow_payg:
                 candidates = payg_cands
@@ -2194,25 +2360,47 @@ class PolicyRouter:
         total_after = max(1, int(cohort_total_before) + 1)
         min_ratio = policy.defaults.min_multi_agent_lightweight_ratio
         required_light = math.ceil(total_after * min_ratio) if total_after >= 2 else 0
-        need_lightweight = (
-            bool(force_lightweight)
-            if force_lightweight is not None
-            else (total_after >= 2 and int(cohort_lightweight_before) < required_light)
-        )
-
         lightweight_fallback = False
-        if need_lightweight:
+        tier_fallback = False
+
+        if force_lightweight is True or tier_clean == "lightweight":
             light_pool = [c for c in all_candidates if c["lightweight"]]
             if light_pool:
                 pool = light_pool
-                lightweight_quota_applied = True
+                lightweight_quota_applied = force_lightweight is True
             else:
                 pool = all_candidates
                 lightweight_quota_applied = False
                 lightweight_fallback = True
+                if tier_clean == "lightweight":
+                    tier_fallback = True
+        elif tier_clean == "heavy":
+            heavy_pool = [c for c in all_candidates if not c["lightweight"]]
+            if heavy_pool:
+                pool = heavy_pool
+                lightweight_quota_applied = False
+            else:
+                pool = all_candidates
+                lightweight_quota_applied = False
+                tier_fallback = True
         else:
-            pool = all_candidates
-            lightweight_quota_applied = False
+            need_lightweight = (
+                False
+                if force_lightweight is False
+                else (total_after >= 2 and int(cohort_lightweight_before) < required_light)
+            )
+            if need_lightweight:
+                light_pool = [c for c in all_candidates if c["lightweight"]]
+                if light_pool:
+                    pool = light_pool
+                    lightweight_quota_applied = True
+                else:
+                    pool = all_candidates
+                    lightweight_quota_applied = False
+                    lightweight_fallback = True
+            else:
+                pool = all_candidates
+                lightweight_quota_applied = False
 
         diversify_active, diversity_reason = self.resolve_diversity_decision(
             policy=policy,
@@ -2281,6 +2469,9 @@ class PolicyRouter:
             "lineage": winner["lineage"],
             "zdr": winner["zdr"],
             "lightweight": winner["lightweight"],
+            "tier_requested": tier_clean,
+            "tier_fallback": tier_fallback,
+            "discount_label": winner.get("discount_label", ""),
             "variant": chosen_var,
             "variant_status": var_status,
             "agent": selected_agent,
@@ -2331,6 +2522,8 @@ class PolicyRouter:
         now_utc: datetime.datetime,
         include_payg: bool,
         active_author_lineage: str | None = None,
+        allowed_providers: set[str] | None = None,
+        excluded_providers: set[str] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, str]]:
         cands: list[dict[str, Any]] = []
         drops: dict[str, str] = {}
@@ -2339,6 +2532,7 @@ class PolicyRouter:
                 cat, policy, role_pol, style_pol, go_usage, req_modalities, req_tokens,
                 excluded_lineages, excluded_models, zdr_only, allow_payg, active_counts, model_counts, now_utc,
                 include_payg, active_author_lineage=active_author_lineage,
+                allowed_providers=allowed_providers, excluded_providers=excluded_providers,
             )
             if cand is not None:
                 cands.append(cand)
@@ -2541,7 +2735,7 @@ class PolicyRouter:
                 if self.cooldowns.get_provider_block(cat.provider_id)
                 else None
             )
-            night_bonus = _night_discount_bonus(cat.model_id, cat.model_key, prov, now) if prov else 0
+            night_bonus, discount_label = _active_discount_window(cat.model_id, cat.model_key, prov, now) if prov else (0, "")
             aa_entry = self._get_aa_entry(cat.model_key, policy)
             eff_mods = sorted(self._effective_modalities(cat, prof, aa_entry))
             eff_ctx = self._effective_context_limit(cat, aa_entry)
@@ -2565,6 +2759,7 @@ class PolicyRouter:
                     "tags": list(prof.tags) if prof else [],
                     "notes": prof.notes if prof else "",
                     "night_discount_active": night_bonus > 0,
+                    "discount_label": discount_label,
                     "policy_denied": denied,
                     "policy_disabled": policy_disabled,
                     "cooldown": cooldown,
@@ -2586,4 +2781,5 @@ class PolicyRouter:
             "batch_preview": batch_preview,
             "catalog_source": catalog_source,
             "go_usage": go_usage.to_dict() if go_usage else None,
+            "active_discounts": active_provider_discounts(policy, now),
         }

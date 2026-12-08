@@ -27,7 +27,7 @@ class ProbabilisticRoutingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
         self.policy_path = os.path.join(self.tmpdir.name, "routing_policy.toml")
-        with open("/home/user/.config/opencode-mcp/routing_policy.toml", "rb") as src:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "routing_policy.example.toml"), "rb") as src:
             self.base_toml = src.read()
         with open(self.policy_path, "wb") as dst:
             dst.write(self.base_toml)
@@ -256,7 +256,7 @@ class ConcurrentCohortEnforcementTests(unittest.TestCase):
         os.makedirs(self.work_dir, exist_ok=True)
         self.mock_bin = os.path.join(self.tmpdir.name, "mock_opencode.py")
 
-        with open("/home/user/.config/opencode-mcp/routing_policy.toml", "r", encoding="utf-8") as fh:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "routing_policy.example.toml"), "r", encoding="utf-8") as fh:
             toml_text = fh.read()
         with open(self.policy_path, "w", encoding="utf-8") as fh:
             fh.write(toml_text)
