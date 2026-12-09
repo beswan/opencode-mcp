@@ -250,16 +250,10 @@ class AASyncHardeningTests(IsolatedEnvMixin, unittest.TestCase):
     def test_version_docstrings_and_user_agent(self) -> None:
         self.assertEqual(policy.__version__, version.VERSION)
         self.assertEqual(aa_sync.__version__, version.VERSION)
-        self.assertIn("v0.6.2", policy.__doc__ or "")
-        self.assertIn("v0.6.2", aa_sync.__doc__ or "")
-        self.assertEqual(
-            aa_sync.AA_USER_AGENT,
-            f"opencode-mcp/{version.VERSION_NUM} (+https://artificialanalysis.ai)",
-        )
-        self.assertEqual(
-            aa_sync.AA_USER_AGENT,
-            "opencode-mcp/0.6.2 (+https://artificialanalysis.ai)",
-        )
+        self.assertIn(version.VERSION, policy.__doc__ or "")
+        self.assertIn(version.VERSION, aa_sync.__doc__ or "")
+        expected_ua = f"opencode-mcp/{version.VERSION_NUM} (+https://artificialanalysis.ai)"
+        self.assertEqual(aa_sync.AA_USER_AGENT, expected_ua)
 
         captured_headers: dict[str, str] = {}
 
@@ -283,10 +277,7 @@ class AASyncHardeningTests(IsolatedEnvMixin, unittest.TestCase):
         with mock.patch("aa_sync.urllib.request.urlopen", side_effect=_fake_urlopen):
             rsc = aa_sync.fetch_rsc_text("https://artificialanalysis.ai/models/glm-5-4", timeout=15)
         self.assertIn("initialModels", rsc)
-        self.assertEqual(
-            captured_headers.get("User-agent"),
-            "opencode-mcp/0.6.2 (+https://artificialanalysis.ai)",
-        )
+        self.assertEqual(captured_headers.get("User-agent"), expected_ua)
 
     def test_concurrent_atomic_write_json_0600_and_failure_cleanup(self) -> None:
         target = os.path.join(self.state_dir, "aa_benchmarks.json")

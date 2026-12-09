@@ -91,7 +91,7 @@ class ServerV62HardeningTests(IsolatedEnvMixin, unittest.TestCase):
 
     def test_version_and_inactivity_schema_updated(self) -> None:
         self.assertEqual(server.SERVER_VERSION, version.VERSION)
-        self.assertEqual(server.SERVER_VERSION, "v0.6.2")
+        self.assertRegex(server.SERVER_VERSION, r"^v\d+\.\d+\.\d+$")
 
         run_schema = next(t for t in server.TOOLS_SCHEMA if t["name"] == "opencode_run")
         inactivity = run_schema["inputSchema"]["properties"]["inactivity_timeout_seconds"]
@@ -108,13 +108,14 @@ class ServerV62HardeningTests(IsolatedEnvMixin, unittest.TestCase):
                 "jsonl",
             )
             resp = json.loads(out_buf.getvalue().splitlines()[0].decode("utf-8"))
-            self.assertEqual(resp["result"]["serverInfo"]["version"], "v0.6.2")
-            self.assertIn("v0.6.2", resp["result"]["instructions"])
+            self.assertEqual(resp["result"]["serverInfo"]["version"], version.VERSION)
+            self.assertIn(version.VERSION, resp["result"]["instructions"])
             self.assertNotIn("v0.6.0", resp["result"]["instructions"])
         finally:
             srv.cancel_all()
             srv._executor.shutdown(wait=True)
             srv._control_executor.shutdown(wait=True)
+            srv._wait_executor.shutdown(wait=True)
 
     def test_files_attachment_and_symlink_into_gemini_token_blocked_even_under_allowed_roots(self) -> None:
         fake_home = os.path.join(self.tmpdir.name, "fake_home")
@@ -250,7 +251,7 @@ class ServerV62HardeningTests(IsolatedEnvMixin, unittest.TestCase):
             )
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
-                lines = [l for l in out_buf.getvalue().splitlines() if l.strip()]
+                lines = [line for line in out_buf.getvalue().splitlines() if line.strip()]
                 if lines:
                     break
                 time.sleep(0.02)
@@ -258,8 +259,9 @@ class ServerV62HardeningTests(IsolatedEnvMixin, unittest.TestCase):
             srv.cancel_all()
             srv._executor.shutdown(wait=True)
             srv._control_executor.shutdown(wait=True)
+            srv._wait_executor.shutdown(wait=True)
 
-        lines = [json.loads(l) for l in out_buf.getvalue().splitlines() if l.strip()]
+        lines = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
         self.assertEqual(len(lines), 1)
         result = lines[0]["result"]
         self.assertTrue(result.get("isError"))

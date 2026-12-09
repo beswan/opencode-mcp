@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install ruff
+        run: python -m pip install --upgrade ruff
+
+      - name: Run ruff check
+        run: ruff check .
+
+      - name: Compile check
+        run: python -m py_compile *.py
+
+      - name: Run unit tests under clean HOME
+        run: |
+          CLEAN_HOME=$(mktemp -d)
+          HOME="$CLEAN_HOME" python -W error::ResourceWarning -m unittest discover -s . -p 'test_*.py' -v
+          test ! -e "$CLEAN_HOME/.local/state/opencode-mcp"
+          rm -rf "$CLEAN_HOME"

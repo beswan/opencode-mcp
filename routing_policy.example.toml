@@ -1,4 +1,4 @@
-# opencode-mcp v0.6.2 선언형 모델·매니저 점수판·하이브리드 Swarm 통제 정책 파일
+# opencode-mcp v0.7.0 선언형 모델·매니저 점수판·하이브리드 Swarm 통제 정책 파일
 #
 # Artificial Analysis(https://artificialanalysis.ai/)의 업무 종류별 벤치마크(task_scores)와
 # AA-PersonalityBench 성격·소통 지표(personality_scores)를 결합해 역할(role)·성격(style)·프롬프트별로
@@ -25,7 +25,9 @@ use_aa_cache = true
 prefer_aa_cache = true                    # aa_benchmarks.json 라이브 동기화 점수 우선 적용
 ignore_remaining_quota = true             # 남은 구독 할당량 %는 순위·확률에 미반영
 selection_strategy = "conditional"        # conditional(다양성 필요 시만 확률) | proportional | deterministic
-score_exponent = 2.5                    # 다양성 발동 시 상위 후보 집중 지수
+diversity_sampling_mode = "softmax"       # softmax(점수차 지수 가중) | power(score_exponent 거듭제곱)
+softmax_temperature = 50.0                # softmax 온도 (낮을수록 상위 집중, 높을수록 균등 분산)
+score_exponent = 2.5                    # power 모드 시 상위 후보 집중 지수
 diversity_min_score_ratio = 0.70          # 다양성 발동 시 1위 점수의 70% 이상만 풀에 포함
 min_multi_agent_lightweight_ratio = 0.50 # 동시/그룹 다중 에이전트 시 최소 50% 경량 모델 강제
 dedupe_same_model = true                # 동일 모델 ID 중복(프로바이더 클론) 상위 1개만 후보 유지
@@ -45,7 +47,11 @@ failed_retention_seconds = 259200 # 실패/타임아웃 워커 기록 72시간 �
 allow_reserved_inspect = false
 protected_paths = [
   "~/.config/opencode-mcp",
-  "~/.gemini/config",
+  "~/.gemini",
+  "~/.config/opencode",
+  "~/.local/share/opencode",
+  "~/.config/gh",
+  "~/.config/telegram-bridge/tokens",
   "~/.ssh",
   "~/.gnupg",
 ]

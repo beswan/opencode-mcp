@@ -446,7 +446,7 @@ class HybridSwarmWorkersAndGuardTests(IsolatedEnvMixin, unittest.TestCase):
 
             # Clean up before merging: removes clean worktree, keeps unmerged branch with warning
             clean_unmerged = h.handle_opencode_workers(
-                {"action": "cleanup", "worker_id": wid},
+                {"action": "cleanup", "worker_id": wid, "delete_branch": True},
                 server.InFlightRequest(3),
             )
             self.assertTrue(clean_unmerged["structured"]["worktree_removed"])
@@ -456,7 +456,7 @@ class HybridSwarmWorkersAndGuardTests(IsolatedEnvMixin, unittest.TestCase):
             # Once merged into main, cleanup (idempotent on worktree) deletes the merged branch cleanly
             subprocess.run(["git", "-C", self.repo_dir, "merge", "--no-edit", "fb-feat"], check=True, capture_output=True)
             clean_merged = h.handle_opencode_workers(
-                {"action": "cleanup", "worker_id": wid},
+                {"action": "cleanup", "worker_id": wid, "delete_branch": True},
                 server.InFlightRequest(4),
             )
             self.assertTrue(clean_merged["structured"]["already_absent"])
@@ -554,8 +554,8 @@ class HybridSwarmWorkersAndGuardTests(IsolatedEnvMixin, unittest.TestCase):
             h.workers.shutdown()
 
     def test_example_policy_schema_and_version_integrity(self) -> None:
-        self.assertEqual(version.VERSION, "v0.6.2")
-        self.assertEqual(version.VERSION_NUM, "0.6.2")
+        self.assertRegex(version.VERSION, r"^v\d+\.\d+\.\d+$")
+        self.assertEqual(version.VERSION_NUM, version.VERSION.lstrip("v"))
         self.assertEqual(server.SERVER_VERSION, version.VERSION)
 
         cfg = policy.PolicyStore(path=EXAMPLE_POLICY_PATH).get_config()

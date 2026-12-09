@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight, robust Stdio MCP server (v0.6.2) wrapping the local OpenCode CLI."""
+"""Lightweight, robust Stdio MCP server (v0.7.0) wrapping the local OpenCode CLI."""
 
 from __future__ import annotations
 
@@ -31,17 +31,23 @@ import aa_sync as aa_sync_mod
 import workers as workers_mod
 from aa_sync import AABenchmarkStore, AASyncError
 from policy import (
-    CatalogAdapter,
     OpenCodeExecutionError,
     PolicyError,
     PolicyRouter,
     PolicyStore,
     RuntimeCooldownStore,
     SecurityPolicy,
-    UsageAdapter,
-    VALID_TIERS,
     active_provider_discounts,
     classify_failure,
+)
+from server_adapters import CatalogAdapter, ModelCatalogAdapter, UsageAdapter
+from server_schemas import (
+    TOOLS_SCHEMA,
+    VALID_AGENTS,
+    VALID_EFFORTS,
+    VALID_ROLES,
+    VALID_STYLES,
+    VALID_TIERS,
 )
 from version import VERSION
 from workers import (
@@ -71,26 +77,20 @@ PREFERRED_DEFAULT_MODELS = (
     "opencode-go/gpt-6-luna",
 )
 PROVIDER_PRIORITY = ("zai-coding-plan", "alibaba-token-plan", "opencode-go", "deepseek")
-VALID_AGENTS = ("build", "plan", "explore", "general")
-VALID_ROLES = (
-    "coding",
-    "terminal",
-    "research",
-    "review",
-    "planning",
-    "writing",
-    "fast",
-    "multimodal",
-    "reasoning",
-    "creative",
-)
-VALID_STYLES = ("auto", "structured", "concise", "expressive", "critical", "factual", "creative")
-VALID_EFFORTS = ("auto", "none", "low", "medium", "high", "xhigh", "max")
 
 MODEL_CACHE_TTL_SECONDS = 60.0
 MAX_LOG_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_WORKERS = 8
 MAX_CONTROL_WORKERS = 4
+MAX_WAIT_WORKERS = 16
+
+
+def _csv_env_override(env_key: str, fallback: tuple[str, ...]) -> tuple[str, ...]:
+    raw = os.environ.get(env_key, "").strip()
+    if not raw:
+        return fallback
+    items = tuple(part.strip() for part in raw.split(",") if part.strip())
+    return items or fallback
 
 
 class RotatingLogger:
@@ -425,18 +425,24 @@ class OpenCodeRunner:
 
     @staticmethod
     def _provider_rank(model_id: str) -> tuple[int, str]:
+        priority = _csv_env_override("OPENCODE_MCP_PROVIDER_PRIORITY", PROVIDER_PRIORITY)
         provider = model_id.split("/", 1)[0]
-        if provider in PROVIDER_PRIORITY:
-            return (PROVIDER_PRIORITY.index(provider), model_id)
-        return (len(PROVIDER_PRIORITY), model_id)
+        if provider in priority:
+            return (priority.index(provider), model_id)
+        return (len(priority), model_id)
 
     def _pick_default_model(self, available: list[str]) -> str:
         env_default = os.environ.get("OPENCODE_MCP_DEFAULT_MODEL", "").strip()
         if env_default:
             return env_default
-        for candidate in PREFERRED_DEFAULT_MODELS:
+        for candidate in _csv_env_override("OPENCODE_MCP_DEFAULT_MODELS", PREFERRED_DEFAULT_MODELS):
             if candidate in available:
                 return candidate
+        if os.environ.get("OPENCODE_MCP_PROVIDER_PRIORITY", "").strip():
+            for prov in _csv_env_override("OPENCODE_MCP_PROVIDER_PRIORITY", PROVIDER_PRIORITY):
+                for model_id in available:
+                    if model_id.startswith(f"{prov}/"):
+                        return model_id
         for model_id in available:
             if model_id.startswith(("alibaba-token-plan/", "opencode-go/")):
                 return model_id
@@ -613,6 +619,35 @@ def _optional_bool_arg(args: dict[str, Any], key: str, default: Any = False) -> 
     return default
 
 
+def _normalize_str_list_arg(args: dict[str, Any], key: str) -> list[str] | None:
+    val = args.get(key)
+    if val is None:
+        return None
+    if isinstance(val, str):
+        return [val]
+    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+        raise OpenCodeExecutionError(f"`{key}` must be an array of strings.", {"code": "invalid_args"})
+    return val
+
+
+def _session_sort_key(item: dict[str, Any]) -> tuple[float, str]:
+    t_obj = item.get("time") if isinstance(item.get("time"), dict) else {}
+    raw_ts = (
+        t_obj.get("updated")
+        if t_obj.get("updated") is not None
+        else item.get("updated")
+        if item.get("updated") is not None
+        else t_obj.get("created")
+        if t_obj.get("created") is not None
+        else item.get("created")
+    )
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        return (float(raw_ts), "")
+    if isinstance(raw_ts, str):
+        return (0.0, raw_ts)
+    return (0.0, "")
+
+
 def _format_git_summary_brief(snap: dict[str, Any]) -> str:
     gs = snap.get("git_summary")
     branch = (gs.get("branch") if isinstance(gs, dict) else None) or snap.get("worktree_branch") or ""
@@ -669,7 +704,7 @@ def _compact_worker_summary_lines(w: dict[str, Any]) -> list[str]:
 
 
 class ToolHandlers:
-    """Implements the 5 MCP tools exposed by opencode-mcp v0.6.2."""
+    """Implements the 5 MCP tools exposed by opencode-mcp v0.7.0."""
 
     def __init__(
         self,
@@ -685,7 +720,7 @@ class ToolHandlers:
         self.cooldowns = RuntimeCooldownStore()
         self.policy_store = policy_store or PolicyStore(logger=LOGGER)
         self.aa_store = aa_store or AABenchmarkStore(logger=LOGGER)
-        self.catalog_adapter = CatalogAdapter(runner.run_cmd, runner.resolve_binary)
+        self.catalog_adapter = ModelCatalogAdapter(runner.run_cmd, runner.resolve_binary)
         self.usage_adapter = UsageAdapter(runner.run_cmd, runner.resolve_binary)
         self.policy_router = policy_router or PolicyRouter(
             self.policy_store, self.catalog_adapter, self.usage_adapter, self.cooldowns, aa_store=self.aa_store
@@ -886,7 +921,25 @@ class ToolHandlers:
         }
         return {"text": "\n".join(header), "structured": structured}
 
-    def handle_run(self, args: dict[str, Any], in_flight: InFlightRequest) -> dict[str, Any]:
+    def _resolve_run_attachments(self, files_arg: Any, work_dir: str, cfg: Any) -> list[str]:
+        if not isinstance(files_arg, list) or not all(isinstance(f, str) for f in files_arg):
+            raise OpenCodeExecutionError("`files` must be an array of file paths.", {"code": "invalid_args"})
+        resolved_files: list[str] = []
+        for fpath in files_arg:
+            expanded = os.path.expanduser(fpath.strip())
+            candidate = expanded if os.path.isabs(expanded) else os.path.abspath(os.path.join(work_dir, expanded))
+            real_candidate = os.path.realpath(candidate)
+            _check_allowed_roots(real_candidate)
+            _check_protected_paths(real_candidate, cfg)
+            if not os.path.isfile(real_candidate):
+                raise OpenCodeExecutionError(
+                    f"Attached file does not exist: {fpath} (resolved: {candidate})",
+                    {"code": "file_not_found", "file": fpath},
+                )
+            resolved_files.append(real_candidate)
+        return resolved_files
+
+    def _parse_run_args(self, args: dict[str, Any]) -> dict[str, Any]:
         prompt = args.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             raise OpenCodeExecutionError("`prompt` must be a non-empty string.", {"code": "invalid_args"})
@@ -902,9 +955,8 @@ class ToolHandlers:
             agent_explicit = str(raw_agent)
 
         role = args.get("role")
-        if role is not None:
-            if not isinstance(role, str) or not role.strip():
-                raise OpenCodeExecutionError("`role` must be a non-empty string.", {"code": "invalid_args"})
+        if role is not None and (not isinstance(role, str) or not role.strip()):
+            raise OpenCodeExecutionError("`role` must be a non-empty string.", {"code": "invalid_args"})
 
         style = args.get("style")
         if style is not None:
@@ -958,26 +1010,10 @@ class ToolHandlers:
                 f"Directory does not exist: {work_dir}",
                 {"code": "invalid_directory", "directory": work_dir},
             )
-        cfg = self._safe_get_policy()
+        safe_cfg = self._safe_get_policy()
         _check_allowed_roots(work_dir)
-        _check_protected_paths(work_dir, cfg)
-
-        files_arg = args.get("files") or []
-        if not isinstance(files_arg, list) or not all(isinstance(f, str) for f in files_arg):
-            raise OpenCodeExecutionError("`files` must be an array of file paths.", {"code": "invalid_args"})
-        resolved_files: list[str] = []
-        for fpath in files_arg:
-            expanded = os.path.expanduser(fpath.strip())
-            candidate = expanded if os.path.isabs(expanded) else os.path.abspath(os.path.join(work_dir, expanded))
-            real_candidate = os.path.realpath(candidate)
-            _check_allowed_roots(real_candidate)
-            _check_protected_paths(real_candidate, cfg)
-            if not os.path.isfile(real_candidate):
-                raise OpenCodeExecutionError(
-                    f"Attached file does not exist: {fpath} (resolved: {candidate})",
-                    {"code": "file_not_found", "file": fpath},
-                )
-            resolved_files.append(real_candidate)
+        _check_protected_paths(work_dir, safe_cfg)
+        resolved_files = self._resolve_run_attachments(args.get("files") or [], work_dir, safe_cfg)
 
         untrusted_context = args.get("untrusted_context")
         if untrusted_context is not None and not isinstance(untrusted_context, str):
@@ -986,8 +1022,7 @@ class ToolHandlers:
         policy_cfg = self.policy_store.get_config()
         default_wall = policy_cfg.lifecycle.default_wall_timeout_seconds
         max_wall = policy_cfg.lifecycle.max_wall_timeout_seconds
-        timeout_raw = args.get("timeout_seconds", default_wall)
-        timeout_seconds = max(10, min(max_wall, _as_int_strict(timeout_raw, "timeout_seconds")))
+        timeout_seconds = max(10, min(max_wall, _as_int_strict(args.get("timeout_seconds", default_wall), "timeout_seconds")))
 
         inactivity_timeout: int | None = None
         if "inactivity_timeout_seconds" in args and args["inactivity_timeout_seconds"] is not None:
@@ -996,20 +1031,6 @@ class ToolHandlers:
         on_rpc_timeout = args.get("on_rpc_timeout", "promote")
         if on_rpc_timeout not in ("promote", "hard"):
             raise OpenCodeExecutionError("`on_rpc_timeout` must be 'promote' or 'hard'.", {"code": "invalid_args"})
-
-        exclude_family = args.get("exclude_family")
-        if exclude_family is not None:
-            if isinstance(exclude_family, str):
-                exclude_family = [exclude_family]
-            elif not isinstance(exclude_family, list) or not all(isinstance(x, str) for x in exclude_family):
-                raise OpenCodeExecutionError("`exclude_family` must be an array of strings.", {"code": "invalid_args"})
-
-        exclude_models = args.get("exclude_models")
-        if exclude_models is not None:
-            if isinstance(exclude_models, str):
-                exclude_models = [exclude_models]
-            elif not isinstance(exclude_models, list) or not all(isinstance(x, str) for x in exclude_models):
-                raise OpenCodeExecutionError("`exclude_models` must be an array of strings.", {"code": "invalid_args"})
 
         tier_arg = args.get("tier")
         tier_clean: str | None = None
@@ -1028,25 +1049,6 @@ class ToolHandlers:
                 raise OpenCodeExecutionError("`provider` must be a non-empty string.", {"code": "invalid_args"})
             provider_clean = provider_arg.strip()
 
-        exclude_providers = args.get("exclude_providers")
-        if exclude_providers is not None:
-            if isinstance(exclude_providers, str):
-                exclude_providers = [exclude_providers]
-            elif not isinstance(exclude_providers, list) or not all(isinstance(x, str) for x in exclude_providers):
-                raise OpenCodeExecutionError("`exclude_providers` must be an array of strings.", {"code": "invalid_args"})
-
-        allow_shared_working_tree = _optional_bool_arg(args, "allow_shared_working_tree", False)
-
-        thinking = _optional_bool_arg(args, "thinking", False)
-        archived = _optional_bool_arg(args, "archived", True)
-        run_in_background = _optional_bool_arg(args, "run_in_background", False)
-        strict_variant = _optional_bool_arg(args, "strict_variant", False)
-        allow_payg = _optional_bool_arg(args, "allow_payg", False)
-        auto_fallback = _optional_bool_arg(args, "auto_fallback", False)
-        zdr_only = _optional_bool_arg(args, "zdr_only", None)
-        diversify = _optional_bool_arg(args, "diversify", None)
-        inject_context = _optional_bool_arg(args, "inject_context", None)
-
         group = args.get("group")
         if group is not None and not isinstance(group, str):
             raise OpenCodeExecutionError("`group` must be a string.", {"code": "invalid_args"})
@@ -1056,50 +1058,275 @@ class ToolHandlers:
         if title is not None and not isinstance(title, str):
             raise OpenCodeExecutionError("`title` must be a string.", {"code": "invalid_args"})
 
+        return {
+            "prompt": prompt,
+            "requested_model": args.get("model"),
+            "agent_explicit": agent_explicit,
+            "role": role,
+            "style": style,
+            "effort": effort,
+            "session_id": session_id,
+            "fork": fork,
+            "worktree": worktree,
+            "worktree_name": worktree_name,
+            "work_dir": work_dir,
+            "resolved_files": resolved_files,
+            "untrusted_context": untrusted_context,
+            "policy_cfg": policy_cfg,
+            "timeout_seconds": timeout_seconds,
+            "inactivity_timeout": inactivity_timeout,
+            "on_rpc_timeout": on_rpc_timeout,
+            "exclude_family": _normalize_str_list_arg(args, "exclude_family"),
+            "exclude_models": _normalize_str_list_arg(args, "exclude_models"),
+            "tier_clean": tier_clean,
+            "provider_clean": provider_clean,
+            "exclude_providers": _normalize_str_list_arg(args, "exclude_providers"),
+            "allow_shared_working_tree": _optional_bool_arg(args, "allow_shared_working_tree", False),
+            "thinking": _optional_bool_arg(args, "thinking", False),
+            "archived": _optional_bool_arg(args, "archived", True),
+            "run_in_background": _optional_bool_arg(args, "run_in_background", False),
+            "strict_variant": _optional_bool_arg(args, "strict_variant", False),
+            "allow_payg": _optional_bool_arg(args, "allow_payg", False),
+            "auto_fallback": _optional_bool_arg(args, "auto_fallback", False),
+            "zdr_only": _optional_bool_arg(args, "zdr_only", None),
+            "diversify": _optional_bool_arg(args, "diversify", None),
+            "inject_context": _optional_bool_arg(args, "inject_context", None),
+            "group_clean": group_clean,
+            "title": title,
+        }
+
+    def _cohort_snapshot_for(
+        self, w_counts: dict[str, Any], *, group_clean: str | None, work_dir: str, participates_cohort: bool
+    ) -> tuple[int, int]:
+        if group_clean:
+            w_grp = (w_counts.get("group_totals") or {}).get(group_clean) or {}
+            pre = self._prestart_group.get(group_clean) or {}
+            return int(w_grp.get("total", 0)) + len(pre), int(w_grp.get("lightweight", 0)) + sum(
+                1 for v in pre.values() if v
+            )
+        if participates_cohort:
+            w_dir = (w_counts.get("running_by_dir") or {}).get(work_dir) or {}
+            pre = self._prestart_dir.get(work_dir) or {}
+            return int(w_dir.get("total", 0)) + len(pre), int(w_dir.get("lightweight", 0)) + sum(
+                1 for v in pre.values() if v
+            )
+        return 0, 0
+
+    def _reserve_prestart_token(
+        self, *, group_clean: str | None, work_dir: str, participates_cohort: bool, is_lightweight: bool
+    ) -> str | None:
+        if not participates_cohort:
+            return None
+        tok = secrets.token_hex(8)
+        if group_clean:
+            self._prestart_group.setdefault(group_clean, {})[tok] = is_lightweight
+        else:
+            self._prestart_dir.setdefault(work_dir, {})[tok] = is_lightweight
+        return tok
+
+    def _release_prestart_token(
+        self, token: str | None, *, group_clean: str | None, work_dir: str, participates_cohort: bool
+    ) -> None:
+        if token is None:
+            return
+        with self._cohort_lock:
+            if group_clean:
+                bucket = self._prestart_group.get(group_clean)
+                if bucket is not None:
+                    bucket.pop(token, None)
+                    if not bucket:
+                        self._prestart_group.pop(group_clean, None)
+            elif participates_cohort:
+                bucket = self._prestart_dir.get(work_dir)
+                if bucket is not None:
+                    bucket.pop(token, None)
+                    if not bucket:
+                        self._prestart_dir.pop(work_dir, None)
+
+    @staticmethod
+    def _prepare_run_execution(
+        parsed: dict[str, Any], selection: dict[str, Any], parallel_build_risk: bool
+    ) -> tuple[str, str, list[str]]:
         warnings: list[str] = []
+        effective_agent = selection["agent"]
+        agent_explicit = parsed["agent_explicit"]
+        if parsed["role"] and agent_explicit is not None:
+            warnings.append(f"Explicit `agent='{agent_explicit}'` took precedence over role '{selection['role']}'.")
+        if selection.get("lightweight_fallback"):
+            warnings.append("No eligible lightweight model matched constraints; fell back to standard model pool.")
+        if selection.get("tier_fallback"):
+            warnings.append(f"No model matched requested tier '{selection.get('tier_requested')}'; fell back to eligible pool.")
+
+        final_prompt = parsed["prompt"]
+        untrusted = parsed["untrusted_context"]
+        if untrusted:
+            if agent_explicit in ("build", "general"):
+                raise OpenCodeExecutionError(
+                    "`untrusted_context` cannot be combined with write/shell agents (`build`, `general`). Use `plan` or `explore`.",
+                    {"code": "untrusted_requires_readonly_agent", "agent": agent_explicit},
+                )
+            if effective_agent in ("build", "general"):
+                effective_agent = "plan"
+                warnings.append("Downgraded agent to `plan` (read-only) because `untrusted_context` was provided.")
+            final_prompt = f"{final_prompt.rstrip()}\n\n{_wrap_untrusted(untrusted)}"
+
+        work_dir = parsed["work_dir"]
+        _check_protected_paths(work_dir, parsed["policy_cfg"])
+
+        session_id = parsed["session_id"]
+        fork = parsed["fork"]
+        worktree = parsed["worktree"]
+        if (
+            effective_agent == "build"
+            and not worktree
+            and not parsed["allow_shared_working_tree"]
+            and not (session_id and not fork)
+            and parallel_build_risk
+            and is_git_repo(work_dir)
+        ):
+            raise OpenCodeExecutionError(
+                "Parallel or grouped `build` workers inside a Git repository require `worktree=true` to prevent collisions. "
+                "Pass `worktree=true` (and optional `worktree_name`) or `allow_shared_working_tree=true` to override.",
+                {"code": "worktree_required_for_parallel_build", "directory": work_dir},
+            )
+
+        inject = parsed["inject_context"]
+        should_inject = (
+            bool(parsed["role"] or parsed["run_in_background"] or parsed["group_clean"])
+            if inject is None
+            else inject
+        )
+        if should_inject and not session_id:
+            header = _build_worker_context_header(
+                model=selection["model"],
+                agent=effective_agent,
+                role=selection["role"],
+                directory=work_dir,
+                group=parsed["group_clean"],
+                worktree=worktree,
+            )
+            final_prompt = f"{header}\n{final_prompt}"
+        return effective_agent, final_prompt, warnings
+
+    @staticmethod
+    def _build_run_cli_args(
+        parsed: dict[str, Any], effective_agent: str, final_prompt: str, chosen_model: str
+    ) -> list[str]:
+        cmd = [
+            "run",
+            "--format",
+            "json",
+            "--auto",
+            "--model",
+            chosen_model,
+            "--agent",
+            effective_agent,
+        ]
+        if parsed["session_id"]:
+            cmd.extend(["--session", parsed["session_id"]])
+            if parsed["fork"]:
+                cmd.append("--fork")
+        else:
+            title = parsed["title"]
+            stitle = title.strip() if isinstance(title, str) and title.strip() else _default_session_title(parsed["prompt"])
+            cmd.extend(["--title", stitle])
+            if parsed["archived"]:
+                cmd.append("--archived")
+        if parsed["thinking"]:
+            cmd.append("--thinking")
+        for fpath in parsed["resolved_files"]:
+            cmd.extend(["--file", fpath])
+        cmd.extend(["--", final_prompt])
+        return cmd
+
+    def _make_bg_fallback_selector(
+        self,
+        parsed: dict[str, Any],
+        selection: dict[str, Any],
+        effective_agent: str,
+        final_prompt: str,
+        participates_cohort: bool,
+        initial_is_light: bool,
+    ) -> Any:
+        group_clean = parsed["group_clean"]
+        work_dir = parsed["work_dir"]
+
+        def _bg_fallback_selector(
+            _failed_model: str, _err_class: str, tried_base_models: list[str]
+        ) -> dict[str, Any] | None:
+            with self._cohort_lock:
+                fb_counts = self.workers.active_counts()
+                fb_tot, fb_light = self._cohort_snapshot_for(
+                    fb_counts, group_clean=group_clean, work_dir=work_dir, participates_cohort=participates_cohort
+                )
+                adj_tot = max(0, fb_tot - 1) if participates_cohort else fb_tot
+                adj_light = (
+                    max(0, fb_light - (1 if initial_is_light else 0))
+                    if participates_cohort
+                    else fb_light
+                )
+                try:
+                    fb_sel = self.policy_router.select(
+                        requested_model=None,
+                        role=parsed["role"],
+                        style=parsed["style"],
+                        effort=parsed["effort"],
+                        strict_variant=False,
+                        agent_explicit=effective_agent,
+                        prompt=parsed["prompt"],
+                        files=parsed["resolved_files"],
+                        exclude_family=parsed["exclude_family"],
+                        exclude_models=list(parsed["exclude_models"] or []) + list(tried_base_models),
+                        zdr_only=parsed["zdr_only"],
+                        allow_payg=parsed["allow_payg"],
+                        active_provider_counts=fb_counts.get("by_provider", {}),
+                        active_model_counts=fb_counts.get("by_model", {}),
+                        active_author_lineage=fb_counts.get("recent_author_lineage_by_dir", {}).get(work_dir),
+                        cohort_total_before=adj_tot,
+                        cohort_lightweight_before=adj_light,
+                        force_lightweight=True if selection.get("lightweight_quota_applied") else None,
+                        tier=parsed["tier_clean"],
+                        provider=parsed["provider_clean"],
+                        exclude_providers=parsed["exclude_providers"],
+                        diversify=parsed["diversify"],
+                        group=group_clean,
+                        in_flight=None,
+                    )
+                except PolicyError:
+                    return None
+                return {
+                    "model": fb_sel["model"],
+                    "provider_id": fb_sel["provider_id"],
+                    "lineage": fb_sel["lineage"],
+                    "lightweight": bool(fb_sel.get("lightweight", False)),
+                    "cli_args": self._build_run_cli_args(parsed, effective_agent, final_prompt, fb_sel["model"]),
+                }
+
+        return _bg_fallback_selector
+
+    def handle_run(self, args: dict[str, Any], in_flight: InFlightRequest) -> dict[str, Any]:
+        parsed = self._parse_run_args(args)
+        work_dir = parsed["work_dir"]
+        group_clean = parsed["group_clean"]
+        session_id = parsed["session_id"]
+        fork = parsed["fork"]
         participates_cohort = bool(group_clean) or not (session_id and not fork)
         res_token: str | None = None
 
-        def _cohort_snapshot(w_counts: dict[str, Any]) -> tuple[int, int]:
-            if group_clean:
-                w_grp = (w_counts.get("group_totals") or {}).get(group_clean) or {}
-                pre = self._prestart_group.get(group_clean) or {}
-                return int(w_grp.get("total", 0)) + len(pre), int(w_grp.get("lightweight", 0)) + sum(
-                    1 for v in pre.values() if v
-                )
-            if participates_cohort:
-                w_dir = (w_counts.get("running_by_dir") or {}).get(work_dir) or {}
-                pre = self._prestart_dir.get(work_dir) or {}
-                return int(w_dir.get("total", 0)) + len(pre), int(w_dir.get("lightweight", 0)) + sum(
-                    1 for v in pre.values() if v
-                )
-            return 0, 0
-
         def _release_prestart(_wid: str | None = None) -> None:
             nonlocal res_token
-            with self._cohort_lock:
-                tok = res_token
-                if tok is None:
-                    return
-                res_token = None
-                if group_clean:
-                    bucket = self._prestart_group.get(group_clean)
-                    if bucket is not None:
-                        bucket.pop(tok, None)
-                        if not bucket:
-                            self._prestart_group.pop(group_clean, None)
-                elif participates_cohort:
-                    bucket = self._prestart_dir.get(work_dir)
-                    if bucket is not None:
-                        bucket.pop(tok, None)
-                        if not bucket:
-                            self._prestart_dir.pop(work_dir, None)
+            tok = res_token
+            res_token = None
+            self._release_prestart_token(
+                tok, group_clean=group_clean, work_dir=work_dir, participates_cohort=participates_cohort
+            )
 
-        parallel_build_risk = False
         with self._cohort_lock:
             w_counts = self.workers.active_counts()
             recent_lineage = w_counts.get("recent_author_lineage_by_dir", {}).get(work_dir)
-            tot_before, light_before = _cohort_snapshot(w_counts)
+            tot_before, light_before = self._cohort_snapshot_for(
+                w_counts, group_clean=group_clean, work_dir=work_dir, participates_cohort=participates_cohort
+            )
             other_prestart_dir = len(self._prestart_dir.get(work_dir) or {})
             parallel_build_risk = (
                 bool(group_clean)
@@ -1107,169 +1334,96 @@ class ToolHandlers:
                 or other_prestart_dir > 0
             )
             selection = self.policy_router.select(
-                requested_model=args.get("model"),
-                role=role,
-                style=style,
-                effort=effort,
-                strict_variant=strict_variant,
-                agent_explicit=agent_explicit,
-                prompt=prompt,
-                files=resolved_files,
-                exclude_family=exclude_family,
-                exclude_models=exclude_models,
-                zdr_only=zdr_only,
-                allow_payg=allow_payg,
+                requested_model=parsed["requested_model"],
+                role=parsed["role"],
+                style=parsed["style"],
+                effort=parsed["effort"],
+                strict_variant=parsed["strict_variant"],
+                agent_explicit=parsed["agent_explicit"],
+                prompt=parsed["prompt"],
+                files=parsed["resolved_files"],
+                exclude_family=parsed["exclude_family"],
+                exclude_models=parsed["exclude_models"],
+                zdr_only=parsed["zdr_only"],
+                allow_payg=parsed["allow_payg"],
                 active_provider_counts=w_counts.get("by_provider", {}),
                 active_model_counts=w_counts.get("by_model", {}),
                 active_author_lineage=recent_lineage,
                 cohort_total_before=tot_before,
                 cohort_lightweight_before=light_before,
-                tier=tier_clean,
-                provider=provider_clean,
-                exclude_providers=exclude_providers,
-                diversify=diversify,
+                tier=parsed["tier_clean"],
+                provider=parsed["provider_clean"],
+                exclude_providers=parsed["exclude_providers"],
+                diversify=parsed["diversify"],
                 group=group_clean,
                 in_flight=in_flight,
             )
-            if participates_cohort:
-                res_token = secrets.token_hex(8)
-                is_light_sel = bool(selection.get("lightweight", False))
-                if group_clean:
-                    self._prestart_group.setdefault(group_clean, {})[res_token] = is_light_sel
-                else:
-                    self._prestart_dir.setdefault(work_dir, {})[res_token] = is_light_sel
+            res_token = self._reserve_prestart_token(
+                group_clean=group_clean,
+                work_dir=work_dir,
+                participates_cohort=participates_cohort,
+                is_lightweight=bool(selection.get("lightweight", False)),
+            )
 
         try:
-            effective_agent = selection["agent"]
-            if role and agent_explicit is not None:
-                warnings.append(f"Explicit `agent='{agent_explicit}'` took precedence over role '{selection['role']}'.")
-            if selection.get("lightweight_fallback"):
-                warnings.append("No eligible lightweight model matched constraints; fell back to standard model pool.")
-            if selection.get("tier_fallback"):
-                warnings.append(f"No model matched requested tier '{selection.get('tier_requested')}'; fell back to eligible pool.")
-
-            # Enforce untrusted_context isolation (read-only agent required)
-            final_prompt = prompt
-            if untrusted_context:
-                if agent_explicit in ("build", "general"):
-                    raise OpenCodeExecutionError(
-                        "`untrusted_context` cannot be combined with write/shell agents (`build`, `general`). Use `plan` or `explore`.",
-                        {"code": "untrusted_requires_readonly_agent", "agent": agent_explicit},
-                    )
-                if effective_agent in ("build", "general"):
-                    effective_agent = "plan"
-                    warnings.append("Downgraded agent to `plan` (read-only) because `untrusted_context` was provided.")
-                final_prompt = f"{prompt.rstrip()}\n\n{_wrap_untrusted(untrusted_context)}"
-
-            _check_protected_paths(work_dir, policy_cfg)
-
-            if (
-                effective_agent == "build"
-                and not worktree
-                and not allow_shared_working_tree
-                and not (session_id and not fork)
-                and parallel_build_risk
-                and is_git_repo(work_dir)
-            ):
-                raise OpenCodeExecutionError(
-                    "Parallel or grouped `build` workers inside a Git repository require `worktree=true` to prevent collisions. "
-                    "Pass `worktree=true` (and optional `worktree_name`) or `allow_shared_working_tree=true` to override.",
-                    {"code": "worktree_required_for_parallel_build", "directory": work_dir},
-                )
-
-            # Inject [Worker Context] header when acting as orchestrated subagent or explicitly requested
-            should_inject = bool(role or run_in_background or group_clean) if inject_context is None else inject_context
-            if should_inject and not session_id:
-                header = _build_worker_context_header(
-                    model=selection["model"],
-                    agent=effective_agent,
-                    role=selection["role"],
-                    directory=work_dir,
-                    group=group_clean,
-                    worktree=worktree,
-                )
-                final_prompt = f"{header}\n{final_prompt}"
-
-            def _build_cli_args(chosen_model: str) -> list[str]:
-                cmd = [
-                    "run",
-                    "--format",
-                    "json",
-                    "--auto",
-                    "--model",
-                    chosen_model,
-                    "--agent",
-                    effective_agent,
-                ]
-                if session_id:
-                    cmd.extend(["--session", session_id])
-                    if fork:
-                        cmd.append("--fork")
-                else:
-                    stitle = title.strip() if isinstance(title, str) and title.strip() else _default_session_title(prompt)
-                    cmd.extend(["--title", stitle])
-                    if archived:
-                        cmd.append("--archived")
-                if thinking:
-                    cmd.append("--thinking")
-                for fpath in resolved_files:
-                    cmd.extend(["--file", fpath])
-                cmd.extend(["--", final_prompt])
-                return cmd
-
+            effective_agent, final_prompt, warnings = self._prepare_run_execution(
+                parsed, selection, parallel_build_risk
+            )
             rpc_override_raw = os.environ.get("OPENCODE_MCP_TEST_HANDOVER_SECONDS", "").strip()
             rpc_override = int(rpc_override_raw) if rpc_override_raw.isdigit() else None
 
+            run_in_background = parsed["run_in_background"]
+            auto_fallback = parsed["auto_fallback"]
+            timeout_seconds = parsed["timeout_seconds"]
             max_attempts = 3 if (auto_fallback and not run_in_background and not session_id) else 1
             started_wall = time.monotonic()
             last_selection = selection
-            excluded_on_retry = list(exclude_family or [])
-            excluded_models_on_retry = list(exclude_models or [])
+            excluded_on_retry = list(parsed["exclude_family"] or [])
+            excluded_models_on_retry = list(parsed["exclude_models"] or [])
             tried_models: list[str] = []
 
             for attempt in range(max_attempts):
                 if attempt > 0:
-                    elapsed = int(time.monotonic() - started_wall)
-                    rem_timeout = timeout_seconds - elapsed
+                    rem_timeout = timeout_seconds - int(time.monotonic() - started_wall)
                     if rem_timeout <= 5:
                         break
-                    # Re-select avoiding previously failed model (cooldown already recorded)
                     with self._cohort_lock:
                         retry_counts = self.workers.active_counts()
-                        r_tot, r_light = _cohort_snapshot(retry_counts)
+                        r_tot, r_light = self._cohort_snapshot_for(
+                            retry_counts, group_clean=group_clean, work_dir=work_dir, participates_cohort=participates_cohort
+                        )
                         last_selection = self.policy_router.select(
                             requested_model=None,
-                            role=role,
-                            style=style,
-                            effort=effort,
+                            role=parsed["role"],
+                            style=parsed["style"],
+                            effort=parsed["effort"],
                             strict_variant=False,
                             agent_explicit=effective_agent,
-                            prompt=prompt,
-                            files=resolved_files,
+                            prompt=parsed["prompt"],
+                            files=parsed["resolved_files"],
                             exclude_family=excluded_on_retry,
                             exclude_models=excluded_models_on_retry,
-                            zdr_only=zdr_only,
-                            allow_payg=allow_payg,
+                            zdr_only=parsed["zdr_only"],
+                            allow_payg=parsed["allow_payg"],
                             active_provider_counts=retry_counts.get("by_provider", {}),
                             active_model_counts=retry_counts.get("by_model", {}),
                             active_author_lineage=retry_counts.get("recent_author_lineage_by_dir", {}).get(work_dir),
                             cohort_total_before=r_tot,
                             cohort_lightweight_before=r_light,
                             force_lightweight=True if selection.get("lightweight_quota_applied") else None,
-                            tier=tier_clean,
-                            provider=provider_clean,
-                            exclude_providers=exclude_providers,
-                            diversify=diversify,
+                            tier=parsed["tier_clean"],
+                            provider=parsed["provider_clean"],
+                            exclude_providers=parsed["exclude_providers"],
+                            diversify=parsed["diversify"],
                             group=group_clean,
                             in_flight=in_flight,
                         )
-                        if participates_cohort:
-                            res_token = secrets.token_hex(8)
-                            is_light_retry = bool(last_selection.get("lightweight", False))
-                            if group_clean:
-                                self._prestart_group.setdefault(group_clean, {})[res_token] = is_light_retry
-                            else:
-                                self._prestart_dir.setdefault(work_dir, {})[res_token] = is_light_retry
+                        res_token = self._reserve_prestart_token(
+                            group_clean=group_clean,
+                            work_dir=work_dir,
+                            participates_cohort=participates_cohort,
+                            is_lightweight=bool(last_selection.get("lightweight", False)),
+                        )
                     if last_selection.get("lightweight_fallback"):
                         warnings.append("No eligible lightweight model matched constraints on retry; fell back to standard model pool.")
                 else:
@@ -1279,63 +1433,21 @@ class ToolHandlers:
                 tried_models.append(chosen_model)
 
                 bg_fallback_enabled = bool(auto_fallback and run_in_background and not session_id)
-                fb_selector = None
-                if bg_fallback_enabled:
-                    initial_is_light = bool(last_selection.get("lightweight", False))
-
-                    def _bg_fallback_selector(
-                        _failed_model: str, _err_class: str, tried_base_models: list[str]
-                    ) -> dict[str, Any] | None:
-                        with self._cohort_lock:
-                            fb_counts = self.workers.active_counts()
-                            fb_tot, fb_light = _cohort_snapshot(fb_counts)
-                            adj_tot = max(0, fb_tot - 1) if participates_cohort else fb_tot
-                            adj_light = (
-                                max(0, fb_light - (1 if initial_is_light else 0))
-                                if participates_cohort
-                                else fb_light
-                            )
-                            try:
-                                fb_sel = self.policy_router.select(
-                                    requested_model=None,
-                                    role=role,
-                                    style=style,
-                                    effort=effort,
-                                    strict_variant=False,
-                                    agent_explicit=effective_agent,
-                                    prompt=prompt,
-                                    files=resolved_files,
-                                    exclude_family=exclude_family,
-                                    exclude_models=list(exclude_models or []) + list(tried_base_models),
-                                    zdr_only=zdr_only,
-                                    allow_payg=allow_payg,
-                                    active_provider_counts=fb_counts.get("by_provider", {}),
-                                    active_model_counts=fb_counts.get("by_model", {}),
-                                    active_author_lineage=fb_counts.get("recent_author_lineage_by_dir", {}).get(work_dir),
-                                    cohort_total_before=adj_tot,
-                                    cohort_lightweight_before=adj_light,
-                                    force_lightweight=True if selection.get("lightweight_quota_applied") else None,
-                                    tier=tier_clean,
-                                    provider=provider_clean,
-                                    exclude_providers=exclude_providers,
-                                    diversify=diversify,
-                                    group=group_clean,
-                                    in_flight=None,
-                                )
-                            except PolicyError:
-                                return None
-                            return {
-                                "model": fb_sel["model"],
-                                "provider_id": fb_sel["provider_id"],
-                                "lineage": fb_sel["lineage"],
-                                "lightweight": bool(fb_sel.get("lightweight", False)),
-                                "cli_args": _build_cli_args(fb_sel["model"]),
-                            }
-
-                    fb_selector = _bg_fallback_selector
+                fb_selector = (
+                    self._make_bg_fallback_selector(
+                        parsed,
+                        selection,
+                        effective_agent,
+                        final_prompt,
+                        participates_cohort,
+                        bool(last_selection.get("lightweight", False)),
+                    )
+                    if bg_fallback_enabled
+                    else None
+                )
 
                 outcome = self.workers.start_worker(
-                    cli_args=_build_cli_args(chosen_model),
+                    cli_args=self._build_run_cli_args(parsed, effective_agent, final_prompt, chosen_model),
                     work_dir=work_dir,
                     model=chosen_model,
                     provider_id=last_selection["provider_id"],
@@ -1347,14 +1459,14 @@ class ToolHandlers:
                     prompt=final_prompt,
                     session_id=session_id,
                     fork=fork,
-                    worktree=worktree,
-                    worktree_name=worktree_name,
+                    worktree=parsed["worktree"],
+                    worktree_name=parsed["worktree_name"],
                     run_in_background=run_in_background,
                     group=group_clean,
                     wall_timeout_seconds=rem_timeout,
-                    inactivity_timeout_seconds=inactivity_timeout,
-                    on_rpc_timeout=on_rpc_timeout,
-                    thinking=thinking,
+                    inactivity_timeout_seconds=parsed["inactivity_timeout"],
+                    on_rpc_timeout=parsed["on_rpc_timeout"],
+                    thinking=parsed["thinking"],
                     in_flight=in_flight,
                     rpc_handover_override=rpc_override,
                     auto_fallback=bg_fallback_enabled,
@@ -1370,7 +1482,6 @@ class ToolHandlers:
                 if mode == "promoted":
                     return self._format_async_worker(snap, last_selection, promoted=True, warnings=warnings)
 
-                # mode == "completed"
                 if snap["state"] == "FAILED" and attempt + 1 < max_attempts:
                     cls = classify_failure(
                         {
@@ -1573,7 +1684,7 @@ class ToolHandlers:
 
         if action == "cleanup":
             force = _optional_bool_arg(args, "force", False)
-            delete_branch = _optional_bool_arg(args, "delete_branch", True)
+            delete_branch = _optional_bool_arg(args, "delete_branch", False)
             clean_res = self.workers.cleanup_worker_worktree(wid, force=force, delete_branch=delete_branch)
             msg = (
                 f"Cleaned up worktree for {wid}: dir={clean_res['worktree_directory']}, "
@@ -1697,7 +1808,8 @@ class ToolHandlers:
                 for b in info["batch_preview"]
             )
             lines.append(f"Batch Cohort Preview (count={count}): {batch_desc}")
-        for provider in sorted(grouped.keys(), key=lambda p: (PROVIDER_PRIORITY.index(p) if p in PROVIDER_PRIORITY else 99, p)):
+        provider_priority = _csv_env_override("OPENCODE_MCP_PROVIDER_PRIORITY", PROVIDER_PRIORITY)
+        for provider in sorted(grouped.keys(), key=lambda p: (provider_priority.index(p) if p in provider_priority else 99, p)):
             lines.append(f"\n[{provider}] ({len(grouped[provider])})")
             for m in grouped[provider]:
                 suffix = " (default)" if m == default_model else ""
@@ -1760,6 +1872,74 @@ class ToolHandlers:
             },
         }
 
+    def _list_sessions(
+        self, work_dir: str, limit: int, include_archived: bool, in_flight: InFlightRequest
+    ) -> list[dict[str, Any]]:
+        if include_archived:
+            api_res = self.runner.run_cmd(
+                ["api", "GET", "/api/session"],
+                cwd=work_dir,
+                timeout_seconds=20,
+                in_flight=in_flight,
+            )
+            if api_res["returncode"] == 0 and (api_res["stdout"] or "").strip():
+                try:
+                    payload = json.loads(api_res["stdout"])
+                except json.JSONDecodeError:
+                    payload = None
+                raw_items = (
+                    payload.get("data")
+                    if isinstance(payload, dict)
+                    else (payload if isinstance(payload, list) else None)
+                )
+                if isinstance(raw_items, list) and raw_items:
+                    real_work = os.path.realpath(work_dir)
+                    matched: list[dict[str, Any]] = []
+                    for item in raw_items:
+                        if not isinstance(item, dict):
+                            continue
+                        loc = item.get("location") if isinstance(item.get("location"), dict) else {}
+                        item_dir = loc.get("directory") or item.get("directory") or ""
+                        if isinstance(item_dir, str) and item_dir.strip():
+                            real_item_dir = os.path.realpath(os.path.expanduser(item_dir.strip()))
+                            if real_item_dir != real_work and not real_item_dir.startswith(real_work + os.sep):
+                                continue
+                        entry = dict(item)
+                        if "directory" not in entry and item_dir:
+                            entry["directory"] = str(item_dir)
+                        t_obj = item.get("time") if isinstance(item.get("time"), dict) else {}
+                        entry["archived"] = bool(t_obj.get("archived") or item.get("archived"))
+                        matched.append(entry)
+                    matched.sort(key=_session_sort_key, reverse=True)
+                    return matched[:limit]
+
+        res = self.runner.run_cmd(
+            ["session", "list", "-n", str(limit), "--format", "json"],
+            cwd=work_dir,
+            timeout_seconds=20,
+            in_flight=in_flight,
+        )
+        if res["returncode"] != 0:
+            raise OpenCodeExecutionError(
+                f"Failed to list sessions: {(res['stderr'] or res['stdout']).strip()}",
+                {"code": "session_list_failed"},
+            )
+        try:
+            raw_sessions = json.loads(res["stdout"] or "[]")
+        except json.JSONDecodeError as exc:
+            raise OpenCodeExecutionError(f"Invalid JSON from `opencode session list`: {exc}") from exc
+
+        sessions: list[dict[str, Any]] = []
+        if isinstance(raw_sessions, list):
+            for item in raw_sessions:
+                if not isinstance(item, dict):
+                    continue
+                entry = dict(item)
+                t_obj = item.get("time") if isinstance(item.get("time"), dict) else {}
+                entry.setdefault("archived", bool(t_obj.get("archived") or item.get("archived")))
+                sessions.append(entry)
+        return sessions
+
     def handle_opencode_sessions(self, args: dict[str, Any], in_flight: InFlightRequest) -> dict[str, Any]:
         action = args.get("action")
         if action not in ("list", "inspect", "delete"):
@@ -1767,6 +1947,8 @@ class ToolHandlers:
                 "`action` must be one of: list, inspect, delete",
                 {"code": "invalid_args"},
             )
+
+        include_archived = _optional_bool_arg(args, "include_archived", True)
 
         raw_dir = args.get("directory")
         work_dir = (
@@ -1785,32 +1967,20 @@ class ToolHandlers:
         limit = max(1, min(100, _as_int_strict(args.get("limit", 20), "limit")))
 
         if action == "list":
-            res = self.runner.run_cmd(
-                ["session", "list", "-n", str(limit), "--format", "json"],
-                cwd=work_dir,
-                timeout_seconds=20,
-                in_flight=in_flight,
-            )
-            if res["returncode"] != 0:
-                raise OpenCodeExecutionError(
-                    f"Failed to list sessions: {(res['stderr'] or res['stdout']).strip()}",
-                    {"code": "session_list_failed"},
-                )
-            try:
-                sessions = json.loads(res["stdout"] or "[]")
-            except json.JSONDecodeError as exc:
-                raise OpenCodeExecutionError(f"Invalid JSON from `opencode session list`: {exc}") from exc
-
-            lines = [f"Sessions in {work_dir} (showing up to {limit}): {len(sessions)}"]
+            sessions = self._list_sessions(work_dir, limit, include_archived, in_flight)
+            lines = [f"Sessions in {work_dir} (showing up to {limit}, include_archived={include_archived}): {len(sessions)}"]
             for s in sessions:
-                if not isinstance(s, dict):
-                    continue
                 lines.append(
-                    f"- {s.get('id')} | title={s.get('title', '')} | dir={s.get('directory', '')}"
+                    f"- {s.get('id')} | title={s.get('title', '')} | archived={bool(s.get('archived', False))} | dir={s.get('directory', '')}"
                 )
             return {
                 "text": "\n".join(lines),
-                "structured": {"action": "list", "directory": work_dir, "sessions": sessions},
+                "structured": {
+                    "action": "list",
+                    "directory": work_dir,
+                    "include_archived": include_archived,
+                    "sessions": sessions,
+                },
             }
 
         session_id = args.get("session_id")
@@ -2010,418 +2180,6 @@ class ToolHandlers:
         }
 
 
-TOOLS_SCHEMA: list[dict[str, Any]] = [
-    {
-        "name": "opencode_run",
-        "title": "Run OpenCode Agent",
-        "description": (
-            "Delegate a coding, research, code-review, or planning task to the local OpenCode agent. "
-            "Manager models can inspect active capabilities via `opencode_models` and pin a specific `model` at their discretion, "
-            "or omit/`auto` for quota-neutral top-1 specialist routing (conditional score-proportional sampling engages only when "
-            "output diversity is needed via `review`/`creative`, `critical`/`creative` style, brainstorm/debate/comparison prompts, or `diversify=true`). "
-            "Supports 160s background handover and immediate `run_in_background=true`."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "prompt": {
-                    "type": "string",
-                    "description": "Task description, coding instruction, or follow-up message for OpenCode.",
-                },
-                "model": {
-                    "type": "string",
-                    "description": (
-                        "Optional explicit model (`provider/model` or bare model name — recommended when the manager chooses from `opencode_models` scorecard), "
-                        "`'auto'`, or role alias. When omitted/`'auto'`, selects deterministically by specialist capability unless diversity is needed. "
-                        "Explicit PAYG models (`deepseek/*`) require user confirmation (`allow_payg=true`)."
-                    ),
-                },
-                "agent": {
-                    "type": "string",
-                    "enum": list(VALID_AGENTS),
-                    "default": "build",
-                    "description": (
-                        "`build` = full read/write/shell execution (default when `role` is omitted); "
-                        "`plan` = read-only analysis & review; `explore` = fast read-only search; "
-                        "`general` = multi-step research."
-                    ),
-                },
-                "directory": {
-                    "type": "string",
-                    "description": "Working directory path for OpenCode (defaults to OPENCODE_MCP_DEFAULT_DIR or home directory).",
-                },
-                "session_id": {
-                    "type": "string",
-                    "description": "Existing OpenCode session ID (`ses_...`) to continue a multi-turn conversation.",
-                },
-                "fork": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Fork `session_id` before continuing (`--fork`). Requires `session_id`.",
-                },
-                "files": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional list of file paths to attach (`--file`).",
-                },
-                "title": {
-                    "type": "string",
-                    "description": "Optional title for a newly created session.",
-                },
-                "archived": {
-                    "type": "boolean",
-                    "default": True,
-                    "description": "Create new sessions archived so automated runs do not clutter interactive session lists.",
-                },
-                "thinking": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Include model reasoning/thinking blocks in output (`--thinking`).",
-                },
-                "timeout_seconds": {
-                    "type": "integer",
-                    "minimum": 10,
-                    "maximum": 7200,
-                    "default": 1800,
-                    "description": "Overall wall timeout in seconds (10..7200, default 1800). Long sync calls promote cleanly to background at 160s.",
-                },
-                "role": {
-                    "type": "string",
-                    "enum": list(VALID_ROLES),
-                    "description": "Optional collaboration role for multi-criteria AA task & personality model routing and default agent selection.",
-                },
-                "style": {
-                    "type": "string",
-                    "enum": list(VALID_STYLES),
-                    "description": "Optional communication/personality style preset (`structured`, `concise`, `expressive`, `critical`, `factual`, `creative`, or `auto`).",
-                },
-                "effort": {
-                    "type": "string",
-                    "enum": list(VALID_EFFORTS),
-                    "description": "Reasoning effort normalized against model's supported variants (clamp-down only).",
-                },
-                "strict_variant": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "If true, reject unsupported explicit `#variant` instead of clamping down.",
-                },
-                "run_in_background": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "If true, spawn detached worker and return `worker_id` immediately for `opencode_workers`.",
-                },
-                "group": {
-                    "type": "string",
-                    "description": "Optional group label for parallel fan-out and batch `opencode_workers(action='wait')`.",
-                },
-                "worktree": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Isolate Turn 1 in a dedicated git worktree (`--worktree`). Requires a git repository.",
-                },
-                "worktree_name": {
-                    "type": "string",
-                    "description": "Optional safe branch/worktree name (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`). Implies `worktree=true`.",
-                },
-                "exclude_family": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Exclude model lineages (e.g. `['qwen']`) to enforce cross-model verification.",
-                },
-                "exclude_models": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional specific model keys or IDs to exclude from selection.",
-                },
-                "tier": {
-                    "type": "string",
-                    "enum": list(VALID_TIERS),
-                    "default": "auto",
-                    "description": "Coordinator weight-class override: `'heavy'` overrides multi-agent lightweight ratio to pick reasoning/heavy models; `'lightweight'` forces lightweight models; `'auto'` uses policy defaults.",
-                },
-                "provider": {
-                    "type": "string",
-                    "description": "Optional single subscription provider filter (e.g. `zai-coding-plan`, `alibaba-token-plan`, `opencode-go`).",
-                },
-                "exclude_providers": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional provider IDs to exclude from model selection.",
-                },
-                "allow_shared_working_tree": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Explicitly allow parallel/grouped `build` workers in a Git repo without `worktree=true` (not recommended).",
-                },
-                "zdr_only": {
-                    "type": "boolean",
-                    "description": "If true, allow only Zero-Data-Retention models (fail-closed for unlisted models).",
-                },
-                "allow_payg": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Set true ONLY after explicit user confirmation to use Pay-As-You-Go models (`deepseek/*`).",
-                },
-                "auto_fallback": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "If true, retry up to 2 alternative models on immediate 0-token failures (works for both sync and `run_in_background=true` workers).",
-                },
-                "untrusted_context": {
-                    "type": "string",
-                    "description": "External untrusted text wrapped with nonce escaping; enforces read-only agent (`plan`/`explore`).",
-                },
-                "on_rpc_timeout": {
-                    "type": "string",
-                    "enum": ["promote", "hard"],
-                    "default": "promote",
-                    "description": "`promote` hands long sync runs to background at 160s; `hard` kills on timeout.",
-                },
-                "inactivity_timeout_seconds": {
-                    "type": "integer",
-                    "minimum": 30,
-                    "maximum": 7200,
-                    "description": "Override true-hang inactivity termination threshold in seconds (30..7200, default 1200s from policy; clamped to policy `max_wall_timeout_seconds`).",
-                },
-                "inject_context": {
-                    "type": "boolean",
-                    "description": "Prepend concise `[Worker Context]` metadata header (auto-enabled when `role`/`run_in_background`/`group` is set).",
-                },
-                "diversify": {
-                    "type": "boolean",
-                    "description": "Optional override for multi-model output diversity: `true` enables score-proportional random sampling across top candidates; `false` forces top-1 deterministic specialist selection; omit to auto-trigger only on divergent/verification tasks.",
-                },
-            },
-            "required": ["prompt"],
-            "additionalProperties": False,
-        },
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": False,
-            "openWorldHint": True,
-        },
-    },
-    {
-        "name": "opencode_models",
-        "title": "List OpenCode Models",
-        "description": (
-            "List available OpenCode models from configured subscriptions, optionally filtered by provider, "
-            "search keyword, role, or ZDR requirement, with live billing/policy metadata."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "provider": {
-                    "type": "string",
-                    "description": "Optional provider prefix filter (e.g. `zai-coding-plan`, `alibaba-token-plan`, `opencode-go`, `deepseek`).",
-                },
-                "search": {
-                    "type": "string",
-                    "description": "Optional substring filter on `provider/model`.",
-                },
-                "refresh": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Bypass the 60s model cache and refresh from OpenCode.",
-                },
-                "details": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Include billing mode, lineage, ZDR, AA task/personality scores, and night-discount details in text output.",
-                },
-                "role": {
-                    "type": "string",
-                    "enum": list(VALID_ROLES),
-                    "description": "Preview best model selection for a given role.",
-                },
-                "style": {
-                    "type": "string",
-                    "enum": list(VALID_STYLES),
-                    "description": "Preview best model selection for a given personality style preset.",
-                },
-                "refresh_benchmarks": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Fetch live task & personality benchmarks from artificialanalysis.ai into aa_benchmarks.json before listing.",
-                },
-                "count": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 16,
-                    "default": 1,
-                    "description": "Preview multi-agent cohort model allocation across `count` parallel/group agents (enforces >=50% lightweight).",
-                },
-                "zdr_only": {
-                    "type": "boolean",
-                    "description": "Filter models to ZDR-certified only.",
-                },
-                "diversify": {
-                    "type": "boolean",
-                    "description": "Preview multi-agent selection with diversity explicitly enabled (`true`) or disabled (`false`).",
-                },
-                "include_disabled": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Include policy-disabled or denied superseded models in listing (default false keeps only active roster).",
-                },
-            },
-            "additionalProperties": False,
-        },
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "openWorldHint": False,
-        },
-    },
-    {
-        "name": "opencode_sessions",
-        "title": "Manage OpenCode Sessions",
-        "description": (
-            "List recent OpenCode sessions in a directory, inspect a session's metadata and recent "
-            "messages, or delete a finished temporary session."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["list", "inspect", "delete"],
-                    "description": "Operation to perform: `list`, `inspect`, or `delete`.",
-                },
-                "session_id": {
-                    "type": "string",
-                    "description": "Target OpenCode session ID (required for `inspect` and `delete`).",
-                },
-                "directory": {
-                    "type": "string",
-                    "description": "Working directory context (defaults to OPENCODE_MCP_DEFAULT_DIR or home directory).",
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 100,
-                    "default": 20,
-                    "description": "Maximum number of sessions (for `list`) or trailing messages (for `inspect`).",
-                },
-            },
-            "required": ["action"],
-            "additionalProperties": False,
-        },
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": True,
-            "openWorldHint": False,
-        },
-    },
-    {
-        "name": "opencode_health",
-        "title": "Check OpenCode Health",
-        "description": (
-            "Check local OpenCode CLI version, background service status, authenticated providers, "
-            "model counts per provider, policy config status, OpenCode Go quota, and active workers."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        },
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "openWorldHint": False,
-        },
-    },
-    {
-        "name": "opencode_workers",
-        "title": "Manage Async OpenCode Workers",
-        "description": (
-            "Inspect, wait on, send follow-up turns to, inspect git diffs, clean up worktrees, or terminate "
-            "background/promoted OpenCode workers (mirrors Antigravity's `manage_subagents` + `send_message`). "
-            "`wait_seconds` is capped at 120s so long-running jobs can be polled safely without hitting the 180s MCP RPC timeout."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["status", "wait", "list", "send", "interrupt", "kill", "diff", "cleanup"],
-                    "description": "Operation: `status`, `wait`, `list`, `send` (queued FIFO follow-up), `interrupt`, `kill`, `diff` (inspect git stat/patch), or `cleanup` (remove finished worktree/branch).",
-                },
-                "worker_id": {
-                    "type": "string",
-                    "description": "Target worker ID (`wrk_...`). Required for `send`, `interrupt`, `kill`, `diff`, `cleanup`, and single-worker `status`/`wait`.",
-                },
-                "worker_ids": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Multiple worker IDs to wait on together.",
-                },
-                "group": {
-                    "type": "string",
-                    "description": "Filter/wait on all workers in a group tag.",
-                },
-                "wait_mode": {
-                    "type": "string",
-                    "enum": ["all", "any"],
-                    "default": "all",
-                    "description": "Wait for `all` target workers or return as soon as `any` finishes.",
-                },
-                "wait_seconds": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 120,
-                    "default": 90,
-                    "description": "Long-poll wait bound in seconds (clamped <= 120 to stay safely below 180s RPC limit).",
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "Follow-up prompt for `action='send'`.",
-                },
-                "blind": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Display-only anonymization: omits model/session IDs from `status`/`wait`/`list` outputs for blind evaluation.",
-                },
-                "compact": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Return concise summaries without full worker output text for `status`/`wait`/`list` (saves coordinator context).",
-                },
-                "only_completed": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "For `action='wait'`, return only workers in terminal states alongside total/pending counts.",
-                },
-                "max_chars": {
-                    "type": "integer",
-                    "minimum": 500,
-                    "maximum": 60000,
-                    "default": 12000,
-                    "description": "Maximum patch characters returned by `action='diff'`.",
-                },
-                "force": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Force removal of dirty worktree or unmerged branch in `action='cleanup'`.",
-                },
-                "delete_branch": {
-                    "type": "boolean",
-                    "default": True,
-                    "description": "Also delete the worktree branch in `action='cleanup'` (defaults to true; keeps main/master).",
-                },
-            },
-            "required": ["action"],
-            "additionalProperties": False,
-        },
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": True,
-            "openWorldHint": True,
-        },
-    },
-]
-
-
 class JsonRpcTransport:
     """Dual-framing JSON-RPC 2.0 stdio transport (newline-delimited JSON & Content-Length)."""
 
@@ -2513,6 +2271,7 @@ class MCPServer:
         self.handlers.active_count_provider = self.active_count
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS)
         self._control_executor = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONTROL_WORKERS)
+        self._wait_executor = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WAIT_WORKERS)
         self._inflight_lock = threading.Lock()
         self._inflight: dict[Any, InFlightRequest] = {}
         self._shutdown_event = threading.Event()
@@ -2580,10 +2339,16 @@ class MCPServer:
             self._send_error(req_id, -32602, f"Unknown tool: {tool_name}", framing)
             return
 
+        is_wait_call = tool_name == "opencode_workers" and arguments.get("action") == "wait"
         is_control_call = tool_name in ("opencode_models", "opencode_sessions", "opencode_health") or (
             tool_name == "opencode_workers" and arguments.get("action") in ("status", "list", "interrupt", "kill", "diff", "cleanup")
         )
-        pool = self._control_executor if is_control_call else self._executor
+        if is_wait_call:
+            pool = self._wait_executor
+        elif is_control_call:
+            pool = self._control_executor
+        else:
+            pool = self._executor
 
         in_flight = InFlightRequest(req_id)
         self._register_inflight(in_flight)
@@ -2706,6 +2471,7 @@ class MCPServer:
             self.handlers.workers.shutdown()
             self._executor.shutdown(wait=True, cancel_futures=True)
             self._control_executor.shutdown(wait=True, cancel_futures=True)
+            self._wait_executor.shutdown(wait=True, cancel_futures=True)
             LOGGER.log("INFO", f"{SERVER_NAME} stopped cleanly")
         return 0
 
@@ -2721,7 +2487,7 @@ def main() -> int:
         try:
             keys = runner.get_models(refresh=True)
         except Exception:
-            keys = [f"opencode/{k}" for k in aa_sync_mod.KNOWN_SLUG_OVERRIDES]
+            keys = [f"opencode/{k}" for k in aa_sync_mod.load_slug_overrides(logger=LOGGER)]
         summary = aa_store.sync_from_web(keys)
         sys.stderr.write(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
         return 0
@@ -2744,6 +2510,38 @@ def main() -> int:
     except _ShutdownSignal:
         return 0
 
+
+__all__ = [
+    "CatalogAdapter",
+    "DEFAULT_PROTOCOL_VERSION",
+    "InFlightRequest",
+    "JsonRpcTransport",
+    "LOGGER",
+    "MAX_CONTROL_WORKERS",
+    "MAX_LOG_BYTES",
+    "MAX_WAIT_WORKERS",
+    "MAX_WORKERS",
+    "MCPServer",
+    "MODEL_CACHE_TTL_SECONDS",
+    "ModelCatalogAdapter",
+    "OpenCodeRunner",
+    "PREFERRED_DEFAULT_MODELS",
+    "PROVIDER_PRIORITY",
+    "RotatingLogger",
+    "SERVER_NAME",
+    "SERVER_VERSION",
+    "SUPPORTED_PROTOCOL_VERSIONS",
+    "SessionLockRegistry",
+    "TOOLS_SCHEMA",
+    "ToolHandlers",
+    "UsageAdapter",
+    "VALID_AGENTS",
+    "VALID_EFFORTS",
+    "VALID_ROLES",
+    "VALID_STYLES",
+    "VALID_TIERS",
+    "main",
+]
 
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -1,4 +1,4 @@
-"""Stdlib-only Artificial Analysis benchmark & personality collector for opencode-mcp v0.6.2.
+"""Stdlib-only Artificial Analysis benchmark & personality collector for opencode-mcp v0.7.0.
 
 Collects task-specific benchmark evaluations and AA-PersonalityBench style/trait scores
 from https://artificialanalysis.ai/ Next.js RSC payloads, normalizes them into
@@ -19,6 +19,7 @@ import secrets
 import subprocess
 import threading
 import time
+import tomllib
 import urllib.error
 import urllib.request
 from typing import Any
@@ -386,14 +387,72 @@ def parse_model_page(rsc_text: str, target_slug: str) -> dict[str, Any]:
     )
 
 
-def resolve_aa_slug(model_id: str, known_releases: set[str] | None = None) -> str | None:
+def load_slug_overrides(logger: Any = None) -> dict[str, str]:
+    """Load built-in KNOWN_SLUG_OVERRIDES merged with optional OPENCODE_MCP_AA_SLUGS_FILE JSON/TOML."""
+    merged = dict(KNOWN_SLUG_OVERRIDES)
+    raw_env = os.environ.get("OPENCODE_MCP_AA_SLUGS_FILE", "").strip()
+    if not raw_env:
+        return merged
+
+    target = os.path.abspath(os.path.expanduser(raw_env))
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            content = fh.read()
+    except OSError as exc:
+        if logger is not None:
+            logger.log("WARN", f"AA slug overrides file unreadable ({target}): {exc}")
+        return merged
+
+    try:
+        if target.lower().endswith(".toml"):
+            parsed = tomllib.loads(content)
+        elif target.lower().endswith(".json"):
+            parsed = json.loads(content)
+        else:
+            try:
+                parsed = json.loads(content)
+            except json.JSONDecodeError:
+                parsed = tomllib.loads(content)
+    except Exception as exc:
+        raise AASyncError(
+            f"Malformed AA slug overrides file ({target}): {exc}",
+            {"code": "invalid_slug_overrides", "path": target},
+        ) from exc
+
+    if not isinstance(parsed, dict):
+        raise AASyncError(
+            f"AA slug overrides root must be a table/object ({target})",
+            {"code": "invalid_slug_overrides", "path": target},
+        )
+    if len(parsed) == 1:
+        if isinstance(parsed.get("slugs"), dict):
+            parsed = parsed["slugs"]
+        elif isinstance(parsed.get("overrides"), dict):
+            parsed = parsed["overrides"]
+
+    for raw_k, raw_v in parsed.items():
+        if not isinstance(raw_k, str) or not isinstance(raw_v, str) or not raw_k.strip() or not raw_v.strip():
+            raise AASyncError(
+                f"Invalid AA slug override mapping in {target}: {raw_k!r} -> {raw_v!r}",
+                {"code": "invalid_slug_overrides", "path": target},
+            )
+        merged[raw_k.strip().lower()] = raw_v.strip()
+    return merged
+
+
+def resolve_aa_slug(
+    model_id: str,
+    known_releases: set[str] | None = None,
+    slug_overrides: dict[str, str] | None = None,
+) -> str | None:
     """Resolve an OpenCode model ID (with or without provider prefix) to an AA release slug."""
     raw = model_id.split("#", 1)[0].strip()
     bare = raw.split("/", 1)[1] if "/" in raw else raw
     low = bare.lower()
+    overrides = slug_overrides if slug_overrides is not None else load_slug_overrides()
 
-    if low in KNOWN_SLUG_OVERRIDES:
-        slug = KNOWN_SLUG_OVERRIDES[low]
+    if low in overrides:
+        slug = overrides[low]
         if known_releases is None or slug in known_releases:
             return slug
 
@@ -698,6 +757,7 @@ class AABenchmarkStore:
         total_timeout_seconds: float = 120.0,
     ) -> dict[str, Any]:
         """Fetch live Artificial Analysis task & personality benchmarks and save aa_benchmarks.json."""
+        slug_overrides = load_slug_overrides(logger=self._logger)
         deadline = time.monotonic() + float(total_timeout_seconds)
         errors: list[str] = []
 
@@ -742,7 +802,7 @@ class AABenchmarkStore:
         slug_for_key: dict[str, str] = {}
         unique_slugs: set[str] = set()
         for mkey in model_keys:
-            slug = resolve_aa_slug(mkey, known_releases)
+            slug = resolve_aa_slug(mkey, known_releases, slug_overrides=slug_overrides)
             if slug:
                 slug_for_key[mkey] = slug
                 unique_slugs.add(slug)
@@ -862,7 +922,7 @@ def _discover_local_opencode_models() -> list[str]:
                     return found
         except Exception:
             pass
-    return [f"opencode/{k}" for k in KNOWN_SLUG_OVERRIDES]
+    return [f"opencode/{k}" for k in load_slug_overrides()]
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -95,6 +95,7 @@ class ProbabilisticRoutingTests(IsolatedEnvMixin, unittest.TestCase):
                     auto_infer_from_prompt = false
                     use_aa_cache = false
                     selection_strategy = "proportional"
+                    diversity_sampling_mode = "power"
                     score_exponent = 1.0
 
                     [providers."alibaba-token-plan"]
@@ -171,11 +172,37 @@ class ProbabilisticRoutingTests(IsolatedEnvMixin, unittest.TestCase):
     def test_live_policy_probabilistic_sampling_diversifies_single_role(self) -> None:
         rng = random.Random(7)
         counts = collections.Counter()
+        last_sel: dict = {}
         for _ in range(120):
-            sel = self.router.select(role="research", diversify=True, rng=rng, now_utc=self.day_utc)
-            counts[sel["base_model"]] += 1
-        self.assertGreaterEqual(len(counts), 4)
+            last_sel = self.router.select(role="research", diversify=True, rng=rng, now_utc=self.day_utc)
+            counts[last_sel["base_model"]] += 1
+        self.assertGreaterEqual(len(counts), 3)
         self.assertEqual(counts.most_common(1)[0][0], "alibaba-token-plan/qwen4-max")
+        self.assertGreaterEqual(len(last_sel["candidate_probabilities"]), 4)
+
+        # Legacy power mode (score_exponent = 2.5) preserves broader >= 4 distinct draws
+        with open(self.policy_path, "r", encoding="utf-8") as fh:
+            orig_toml = fh.read()
+        power_toml = orig_toml.replace(
+            'diversity_sampling_mode = "softmax"',
+            'diversity_sampling_mode = "power"',
+            1,
+        )
+        power_path = os.path.join(self.tmpdir.name, "power_policy.toml")
+        self.write_policy(power_toml, power_path)
+        power_router = policy.PolicyRouter(
+            policy.PolicyStore(path=power_path),
+            self.router.catalog_adapter,
+            self.router.usage_adapter,
+            self.cooldowns,
+            aa_store=self.aa_store,
+        )
+        rng_power = random.Random(7)
+        power_counts = collections.Counter()
+        for _ in range(120):
+            sel_p = power_router.select(role="research", diversify=True, rng=rng_power, now_utc=self.day_utc)
+            power_counts[sel_p["base_model"]] += 1
+        self.assertGreaterEqual(len(power_counts), 4)
 
     def test_multi_agent_group_enforces_at_least_50_percent_lightweight(self) -> None:
         rng = random.Random(123)
