@@ -1,4 +1,4 @@
-"""Stdlib-only Artificial Analysis benchmark & personality collector for opencode-mcp v0.5.0.
+"""Stdlib-only Artificial Analysis benchmark & personality collector for opencode-mcp v0.6.2.
 
 Collects task-specific benchmark evaluations and AA-PersonalityBench style/trait scores
 from https://artificialanalysis.ai/ Next.js RSC payloads, normalizes them into
@@ -15,15 +15,20 @@ import json
 import math
 import os
 import re
+import secrets
 import subprocess
-import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 from typing import Any
 
+from version import VERSION, VERSION_NUM
+
+__version__ = VERSION
+
 AA_BASE_URL = "https://artificialanalysis.ai"
+AA_USER_AGENT = f"opencode-mcp/{VERSION_NUM} (+https://artificialanalysis.ai)"
 
 TASK_DIMENSIONS: tuple[str, ...] = (
     "coding",
@@ -214,7 +219,7 @@ def fetch_rsc_text(url: str, timeout: int = 20) -> str:
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "opencode-mcp/0.4.0 (+https://artificialanalysis.ai)",
+            "User-Agent": AA_USER_AGENT,
             "Accept": "text/html,application/xhtml+xml",
         },
     )
@@ -236,6 +241,11 @@ def fetch_rsc_text(url: str, timeout: int = 20) -> str:
         raise AASyncError(
             f"Network error fetching {url}: {exc.reason}",
             {"code": "network_error", "url": url},
+        ) from exc
+    except TimeoutError as exc:
+        raise AASyncError(
+            f"Timeout fetching {url}: {exc}",
+            {"code": "timeout", "url": url},
         ) from exc
 
     low = html.lower()
@@ -528,8 +538,6 @@ def compute_normalized_profile(
     word_count = pbm.get("wordCount")
     if isinstance(word_count, (int, float)) and not isinstance(word_count, bool):
         personality_scores["conciseness"] = round(_clamp(100.0 * (900.0 - float(word_count)) / 680.0), 1)
-    elif slug in ("qwen3-8-max", "qwen3-8-flash-next"):
-        pass
 
     headline_score = int(
         round(
@@ -587,15 +595,32 @@ def _atomic_write_json_0600(path: str, payload: dict[str, Any]) -> None:
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, mode=0o700, exist_ok=True)
-    tmp_path = f"{path}.tmp.{os.getpid()}"
     data = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8") + b"\n"
+    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
     fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
     try:
-        os.write(fd, data)
-    finally:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("Short write while writing JSON temp file")
+            written += n
         os.close(fd)
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, path)
+        fd = -1
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 class AABenchmarkStore:
@@ -670,27 +695,49 @@ class AABenchmarkStore:
         *,
         max_workers: int = 4,
         fetcher: Any = None,
+        total_timeout_seconds: float = 120.0,
     ) -> dict[str, Any]:
         """Fetch live Artificial Analysis task & personality benchmarks and save aa_benchmarks.json."""
-        fetch_fn = fetcher or fetch_rsc_text
+        deadline = time.monotonic() + float(total_timeout_seconds)
         errors: list[str] = []
 
-        lb_rsc = fetch_fn(f"{AA_BASE_URL}/leaderboards/models")
+        def _remaining() -> float:
+            return deadline - time.monotonic()
+
+        def _call_fetch(url: str) -> str:
+            rem = _remaining()
+            if rem <= 0.0:
+                raise AASyncError(
+                    f"AA sync total timeout ({total_timeout_seconds}s) exceeded before fetching {url}",
+                    {"code": "sync_timeout", "url": url},
+                )
+            if fetcher is None:
+                req_timeout = max(2, min(20, int(rem)))
+                return fetch_rsc_text(url, timeout=req_timeout)
+            return fetcher(url)
+
+        lb_rsc = _call_fetch(f"{AA_BASE_URL}/leaderboards/models")
         known_releases = parse_leaderboard_releases(lb_rsc)
 
         pb_by_slug: dict[str, dict[str, float]] = {}
-        try:
-            pb_rsc = fetch_fn(f"{AA_BASE_URL}/evaluations/aa-personalitybench")
-            pb_by_slug = parse_personality_bench(pb_rsc)
-        except Exception as exc:
-            errors.append(f"personalitybench: {exc}")
+        if _remaining() <= 0.0:
+            errors.append(f"personalitybench: total timeout ({total_timeout_seconds}s) exceeded")
+        else:
+            try:
+                pb_rsc = _call_fetch(f"{AA_BASE_URL}/evaluations/aa-personalitybench")
+                pb_by_slug = parse_personality_bench(pb_rsc)
+            except Exception as exc:
+                errors.append(f"personalitybench: {exc}")
 
         opencode_slugs: set[str] = set()
-        try:
-            ca_rsc = fetch_fn(f"{AA_BASE_URL}/agents/coding-agents")
-            opencode_slugs = parse_coding_agents_opencode_slugs(ca_rsc)
-        except Exception as exc:
-            errors.append(f"coding_agents: {exc}")
+        if _remaining() <= 0.0:
+            errors.append(f"coding_agents: total timeout ({total_timeout_seconds}s) exceeded")
+        else:
+            try:
+                ca_rsc = _call_fetch(f"{AA_BASE_URL}/agents/coding-agents")
+                opencode_slugs = parse_coding_agents_opencode_slugs(ca_rsc)
+            except Exception as exc:
+                errors.append(f"coding_agents: {exc}")
 
         slug_for_key: dict[str, str] = {}
         unique_slugs: set[str] = set()
@@ -704,18 +751,43 @@ class AABenchmarkStore:
 
         def _fetch_one(slug: str) -> tuple[str, dict[str, Any] | None, str | None]:
             try:
-                rsc = fetch_fn(f"{AA_BASE_URL}/models/{slug}")
+                rsc = _call_fetch(f"{AA_BASE_URL}/models/{slug}")
                 parsed = parse_model_page(rsc, slug)
                 return slug, parsed, None
             except Exception as exc:
                 return slug, None, str(exc)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(6, max_workers))) as pool:
-            for slug, parsed, err in pool.map(_fetch_one, sorted(unique_slugs)):
-                if parsed is not None:
-                    slug_payloads[slug] = parsed
-                elif err:
-                    errors.append(f"{slug}: {err}")
+        sorted_slugs = sorted(unique_slugs)
+        if sorted_slugs:
+            rem = _remaining()
+            if rem <= 0.0:
+                for slug in sorted_slugs:
+                    errors.append(f"{slug}: total timeout ({total_timeout_seconds}s) exceeded")
+            else:
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(6, max_workers)))
+                all_done = False
+                try:
+                    future_to_slug = {pool.submit(_fetch_one, slug): slug for slug in sorted_slugs}
+                    done_futs, not_done_futs = concurrent.futures.wait(
+                        future_to_slug.keys(),
+                        timeout=max(0.0, _remaining()),
+                    )
+                    for fut, slug in future_to_slug.items():
+                        if fut in done_futs:
+                            try:
+                                _, parsed, err = fut.result()
+                                if parsed is not None:
+                                    slug_payloads[slug] = parsed
+                                elif err:
+                                    errors.append(f"{slug}: {err}")
+                            except Exception as exc:
+                                errors.append(f"{slug}: {exc}")
+                        else:
+                            fut.cancel()
+                            errors.append(f"{slug}: total timeout ({total_timeout_seconds}s) exceeded")
+                    all_done = len(not_done_futs) == 0
+                finally:
+                    pool.shutdown(wait=all_done, cancel_futures=True)
 
         models_out: dict[str, Any] = {}
         by_bare_out: dict[str, Any] = {}

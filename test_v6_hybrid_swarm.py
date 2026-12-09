@@ -9,15 +9,15 @@ import json
 import os
 import stat
 import subprocess
-import tempfile
 import textwrap
-import time
 import unittest
 from zoneinfo import ZoneInfo
 
 import aa_sync
 import policy
 import server
+from test_helpers import EXAMPLE_POLICY_PATH, IsolatedEnvMixin
+import version
 
 
 def _init_temp_git_repo(repo_dir: str) -> str:
@@ -105,23 +105,21 @@ def _zai_alibaba_catalog() -> list[policy.CatalogModel]:
     ]
 
 
-class PolicyV6RoutingAndDiscountsTests(unittest.TestCase):
+def _enable_zai_policy(toml_text: str) -> str:
+    return toml_text.replace(
+        '[providers."zai-coding-plan"]\n# Z.ai Coding Plan 구독 후 `opencode auth login` 완료 시 enabled = true 로 전환하세요.\nenabled = false',
+        '[providers."zai-coding-plan"]\nenabled = true',
+    )
+
+
+class PolicyV6RoutingAndDiscountsTests(IsolatedEnvMixin, unittest.TestCase):
     """Test weekday/weekend DiscountWindow, tier overrides, and provider/exclude_providers filters."""
 
+    def isolated_env_options(self) -> dict[str, object]:
+        return {"policy_transform": _enable_zai_policy}
+
     def setUp(self) -> None:
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.policy_path = os.path.join(self.tmpdir.name, "routing_policy.toml")
-        example_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "routing_policy.example.toml")
-        with open(example_path, "r", encoding="utf-8") as src:
-            toml_text = src.read()
-        # Enable zai-coding-plan in isolated test policy
-        toml_text = toml_text.replace(
-            '[providers."zai-coding-plan"]\n# Z.ai Coding Plan 구독 후 `opencode auth login` 완료 시 enabled = true 로 전환하세요.\nenabled = false',
-            '[providers."zai-coding-plan"]\nenabled = true',
-        )
-        with open(self.policy_path, "w", encoding="utf-8") as dst:
-            dst.write(toml_text)
-        os.chmod(self.policy_path, 0o600)
+        super().setUp()
 
         self.store = policy.PolicyStore(path=self.policy_path)
         self.catalog = _zai_alibaba_catalog()
@@ -140,14 +138,11 @@ class PolicyV6RoutingAndDiscountsTests(unittest.TestCase):
                 return policy.UsageSnapshot("live", True, False, 0.0, 10.0, 10.0, 10.0, False, None)
 
         self.cooldowns = policy.RuntimeCooldownStore()
-        self.aa_store = aa_sync.AABenchmarkStore(path=os.path.join(self.tmpdir.name, "aa.json"))
+        self.aa_store = aa_sync.AABenchmarkStore(path=self.aa_cache_path)
         self.router = policy.PolicyRouter(
             self.store, _StubCatalog(self.catalog), _StubUsage(), self.cooldowns, aa_store=self.aa_store
         )
         self.kst = ZoneInfo("Asia/Seoul")
-
-    def tearDown(self) -> None:
-        self.tmpdir.cleanup()
 
     def test_zai_kst_weekday_and_weekend_discount_boundaries(self) -> None:
         # 2026-12-07 is Monday in KST
@@ -249,28 +244,18 @@ class PolicyV6RoutingAndDiscountsTests(unittest.TestCase):
         self.assertEqual(ctx_none.exception.details["code"], "no_eligible_model")
 
 
-class HybridSwarmWorkersAndGuardTests(unittest.TestCase):
+class HybridSwarmWorkersAndGuardTests(IsolatedEnvMixin, unittest.TestCase):
     """Test parallel build worktree guard, background 0-token auto-fallback, diff, cleanup, and compact."""
 
+    def isolated_env_options(self) -> dict[str, object]:
+        return {"policy_transform": _enable_zai_policy}
+
     def setUp(self) -> None:
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.policy_path = os.path.join(self.tmpdir.name, "routing_policy.toml")
-        self.state_dir = os.path.join(self.tmpdir.name, "state")
+        super().setUp()
         self.repo_dir = os.path.join(self.tmpdir.name, "repo")
         self.base_commit = _init_temp_git_repo(self.repo_dir)
         self.mock_bin = os.path.join(self.tmpdir.name, "mock_opencode.py")
         self.call_log = os.path.join(self.tmpdir.name, "calls.log")
-
-        example_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "routing_policy.example.toml")
-        with open(example_path, "r", encoding="utf-8") as src:
-            toml_text = src.read()
-        toml_text = toml_text.replace(
-            '[providers."zai-coding-plan"]\n# Z.ai Coding Plan 구독 후 `opencode auth login` 완료 시 enabled = true 로 전환하세요.\nenabled = false',
-            '[providers."zai-coding-plan"]\nenabled = true',
-        )
-        with open(self.policy_path, "w", encoding="utf-8") as dst:
-            dst.write(toml_text)
-        os.chmod(self.policy_path, 0o600)
 
         mock_code = textwrap.dedent(
             f"""\
@@ -348,26 +333,10 @@ class HybridSwarmWorkersAndGuardTests(unittest.TestCase):
         with open(self.mock_bin, "w", encoding="utf-8") as fh:
             fh.write(mock_code)
         os.chmod(self.mock_bin, os.stat(self.mock_bin).st_mode | stat.S_IEXEC)
-
-        self.env_patch = {
-            "OPENCODE_BIN": self.mock_bin,
-            "OPENCODE_MCP_POLICY_FILE": self.policy_path,
-            "OPENCODE_MCP_STATE_DIR": self.state_dir,
-            "OPENCODE_MCP_LOG_FILE": "",
-        }
-        self.orig_env = {k: os.environ.get(k) for k in self.env_patch}
-        os.environ.update(self.env_patch)
-
-    def tearDown(self) -> None:
-        for k, v in self.orig_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        self.tmpdir.cleanup()
+        self.set_env("OPENCODE_BIN", self.mock_bin)
 
     def _new_handlers(self) -> server.ToolHandlers:
-        return server.ToolHandlers(server.OpenCodeRunner(), server.SessionLockRegistry())
+        return self.track_workers(server.ToolHandlers(server.OpenCodeRunner(), server.SessionLockRegistry()))
 
     def test_parallel_build_worktree_guard_and_readonly_allowed(self) -> None:
         h = self._new_handlers()
@@ -584,6 +553,25 @@ class HybridSwarmWorkersAndGuardTests(unittest.TestCase):
         finally:
             h.workers.shutdown()
 
+    def test_example_policy_schema_and_version_integrity(self) -> None:
+        self.assertEqual(version.VERSION, "v0.6.2")
+        self.assertEqual(version.VERSION_NUM, "0.6.2")
+        self.assertEqual(server.SERVER_VERSION, version.VERSION)
+
+        cfg = policy.PolicyStore(path=EXAMPLE_POLICY_PATH).get_config()
+        self.assertEqual(cfg.version, 2)
+        self.assertEqual(cfg.warnings, ())
+        self.assertIn("zai-coding-plan", cfg.providers)
+        self.assertIsInstance(cfg.providers["zai-coding-plan"].enabled, bool)
+        self.assertIn("alibaba-token-plan/glm-5.4", cfg.models)
+        self.assertIn("zai-coding-plan/glm-5.4", cfg.models)
+        self.assertEqual(cfg.lifecycle.max_background_workers, 6)
+        self.assertEqual(cfg.lifecycle.max_active_processes, 8)
+
+    @unittest.skipUnless(
+        os.environ.get("OPENCODE_MCP_RUN_LIVE_TESTS") == "1",
+        "Set OPENCODE_MCP_RUN_LIVE_TESTS=1 to run live integration tests",
+    )
     def test_live_routing_policy_and_schema_integrity(self) -> None:
         live_path = os.path.expanduser("~/.config/opencode-mcp/routing_policy.toml")
         if os.path.exists(live_path):
@@ -597,7 +585,7 @@ class HybridSwarmWorkersAndGuardTests(unittest.TestCase):
             self.assertIn("zai-coding-plan/glm-5.4", cfg.models)
             self.assertEqual(cfg.lifecycle.max_background_workers, 6)
             self.assertEqual(cfg.lifecycle.max_active_processes, 8)
-        self.assertEqual(server.SERVER_VERSION, "v0.6.0")
+        self.assertEqual(server.SERVER_VERSION, version.VERSION)
 
 
 if __name__ == "__main__":

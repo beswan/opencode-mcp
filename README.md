@@ -1,8 +1,8 @@
-# opencode-mcp v0.6.0
+# opencode-mcp v0.6.2
 
 로컬 `opencode` CLI(`~/.opencode/bin/opencode`)와 구독 모델(`zai-coding-plan/*`, `alibaba-token-plan/*`, `opencode-go/*`, `deepseek/*`)을 Antigravity의 네이티브 서브에이전트·Swarm 코디네이터 허브처럼 연동하는 무의존성(Stdlib-only) Python MCP 서버입니다.
 
-## 주요 특징 (v0.6.0)
+## 주요 특징 (v0.6.2)
 
 1. **Antigravity Coordinator 허브 통제 파라미터 & 병렬 쓰기 가드**
    - `tier = "auto" | "heavy" | "lightweight"`: 코디네이터가 모델 ID를 외우지 않아도 체급을 직접 지시합니다. 특히 `tier="heavy"`는 다중 에이전트 50% 경량 강제 비율을 코디네이터 재량으로 해제합니다.
@@ -24,19 +24,19 @@
    - **다중 에이전트 경량 모델 최소 50% 강제 (`min_multi_agent_lightweight_ratio = 0.50`)**: 동일 작업(`group` 또는 같은 작업 디렉터리 내 병렬 실행)에 2개 이상 에이전트를 투입할 때는 결정적·확률적 모드 구분 없이 최소 50%를 경량 모델(`lightweight = true`)에서 선택하도록 원자적 코호트 추적(`_cohort_lock` + `WorkerRegistry`)으로 보장합니다.
    - 동기화 캐시: `~/.local/state/opencode-mcp/aa_benchmarks.json` (`0600`). 수동 갱신은 `python3 ~/workspace/opencode-mcp/aa_sync.py --sync` 또는 `opencode_models(refresh_benchmarks=true)`로 실행합니다.
 
-2. **선언형 모델·구독 라우팅 (`~/.config/opencode-mcp/routing_policy.toml`)**
+4. **선언형 모델·구독 라우팅 (`~/.config/opencode-mcp/routing_policy.toml`)**
    - `version = 2` (기존 `version = 1` 단일 `score` TOML과 100% 하위 호환: v1은 기존처럼 `deterministic` 동작)를 지원하며 구독 추가/해지·과금 방식(`flat` / `shared_quota` / `payg`)·허용/차단 목록·심야 할인 시간대·ZDR 여부·타임아웃 임계값을 TOML에서 직접 수정합니다.
    - 파일 변경(`st_ino`, `st_mtime_ns`, `st_size`)을 자동 감지해 무중단 핫 리로드되며, 문법 오류 시 직전 정상 설정(Last-Known-Good)을 유지하고 `opencode_health`에 경고를 표시합니다.
    - 참고 예시 파일: [routing_policy.example.toml](routing_policy.example.toml)
 
-3. **종량제(`payg`) 사용 전 확인 게이트**
+5. **종량제(`payg`) 사용 전 확인 게이트**
    - `deepseek/*` 같은 종량제 모델을 직접 이름 지정해 호출하거나 정액제 플랜이 모두 소진되었을 때 즉시 실행하지 않고 `payg_confirmation_required`를 반환해 사용자에게 먼저 사용 여부를 확인하도록 안내합니다. 사용자가 승인하면 `allow_payg=true`로 실행할 수 있습니다.
 
-4. **비동기 자동 승격 + 충분한 행(Hang) 타임아웃**
+6. **비동기 자동 승격 + 충분한 행(Hang) 타임아웃**
    - Antigravity MCP 클라이언트의 180초 RPC 제한에 걸려 작업이 날아가지 않도록, 동기 `opencode_run`이 `160초`를 넘기면 에러로 죽이지 않고 백그라운드 워커(`worker_id`)로 자연스럽게 승격해 반환합니다.
    - 이후 `opencode_workers(action="wait", worker_id=..., wait_seconds=120)`로 폴링해 이어받으며, 실제 무활동(`inactivity_timeout_seconds`, 기본 20분) 또는 전체 상한(`timeout_seconds`, 기본 30분) 초과 시에만 서버 API(`POST /api/session/{id}/interrupt`)와 프로세스 그룹 정리를 함께 수행합니다.
 
-5. **교차 모델 검증 & 보안 격리**
+7. **교차 모델 검증 & 보안 격리**
    - `exclude_family` / `exclude_models`: 동일 계열 또는 특정 모델을 배제해 이질 모델 교차 검증(`review`)을 강제합니다.
    - `worktree` / `worktree_name`: 병렬 쓰기 작업을 Git worktree로 격리합니다.
    - `untrusted_context`: 외부 원문을 엔티티 이스케이프 + 랜덤 nonce 블록으로 격리하고 읽기 전용 에이전트(`plan`/`explore`)만 허용합니다.
@@ -53,7 +53,10 @@
 
 ```bash
 python3 ~/workspace/opencode-mcp/aa_sync.py --sync
+# 오프라인 단위·모의 테스트 실행 (라이브 통합 테스트는 기본 스킵)
 python3 -m unittest discover -s ~/workspace/opencode-mcp -v
+# 실제 로컬 opencode CLI·~/.config 기반 라이브 통합 테스트 실행
+OPENCODE_MCP_RUN_LIVE_TESTS=1 python3 -m unittest discover -s ~/workspace/opencode-mcp -v
 agy mcp add opencode ~/.local/bin/opencode-mcp-server
 agy mcp list
 ```

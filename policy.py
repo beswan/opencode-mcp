@@ -1,4 +1,4 @@
-"""Declarative model & subscription policy engine for opencode-mcp v0.6.0.
+"""Declarative model & subscription policy engine for opencode-mcp v0.6.2.
 
 Separates invariant selection principles (code) from human-editable subscription,
 model capability, Artificial Analysis task/personality benchmarks, manager-discretion
@@ -28,6 +28,109 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 from aa_sync import AABenchmarkStore, PERSONALITY_DIMENSIONS, TASK_DIMENSIONS
+from version import VERSION
+
+__version__ = VERSION
+
+MANDATORY_PROTECTED_PATHS: tuple[str, ...] = (
+    "~/.config/opencode-mcp",
+    "~/.gemini",
+    "~/.config/opencode",
+    "~/.local/share/opencode",
+    "~/.config/gh",
+    "~/.config/telegram-bridge/tokens",
+    "~/.ssh",
+    "~/.gnupg",
+)
+
+ALLOWED_TOP_KEYS: frozenset[str] = frozenset(
+    {"version", "defaults", "lifecycle", "security", "providers", "roles", "styles", "models"}
+)
+ALLOWED_DEFAULTS_KEYS: frozenset[str] = frozenset(
+    {
+        "role",
+        "style",
+        "zdr_only",
+        "quota_unknown_mode",
+        "degrade_penalty",
+        "tag_bonus",
+        "diversity_bonus",
+        "auto_infer_from_prompt",
+        "active_model_penalty",
+        "use_aa_cache",
+        "prefer_aa_cache",
+        "ignore_remaining_quota",
+        "selection_strategy",
+        "score_exponent",
+        "diversity_min_score_ratio",
+        "min_multi_agent_lightweight_ratio",
+        "dedupe_same_model",
+    }
+)
+ALLOWED_LIFECYCLE_KEYS: frozenset[str] = frozenset(
+    {
+        "rpc_handover_seconds",
+        "stall_warn_seconds",
+        "inactivity_timeout_seconds",
+        "default_wall_timeout_seconds",
+        "max_wall_timeout_seconds",
+        "max_background_workers",
+        "max_active_processes",
+        "done_retention_seconds",
+        "failed_retention_seconds",
+    }
+)
+ALLOWED_SECURITY_KEYS: frozenset[str] = frozenset({"allow_reserved_inspect", "protected_paths"})
+ALLOWED_PROVIDER_KEYS: frozenset[str] = frozenset(
+    {
+        "enabled",
+        "billing_mode",
+        "priority",
+        "max_concurrency",
+        "default_zdr",
+        "allow_unlisted_models",
+        "quota_source",
+        "allow_models",
+        "deny_models",
+        "discount_windows",
+    }
+)
+ALLOWED_DISCOUNT_WINDOW_KEYS: frozenset[str] = frozenset(
+    {"tz", "days", "start", "end", "bonus", "models", "label"}
+)
+ALLOWED_ROLE_KEYS: frozenset[str] = frozenset(
+    {
+        "default_agent",
+        "prefer_tags",
+        "require_tags",
+        "diversity",
+        "diversity_bonus",
+        "quota_penalty_weight",
+        "task_weights",
+        "personality_weights",
+        "task_blend",
+        "personality_blend",
+        "diversify_by_default",
+    }
+)
+ALLOWED_STYLE_KEYS: frozenset[str] = frozenset(
+    {"personality_weights", "task_weights", "personality_blend"}
+)
+ALLOWED_MODEL_KEYS: frozenset[str] = frozenset(
+    {
+        "enabled",
+        "lineage",
+        "zdr",
+        "lightweight",
+        "aa_slug",
+        "score",
+        "modalities",
+        "tags",
+        "task_scores",
+        "personality_scores",
+        "notes",
+    }
+)
 
 VALID_BILLING_MODES = ("flat", "shared_quota", "payg")
 VALID_QUOTA_UNKNOWN_MODES = ("degrade", "block", "ignore")
@@ -242,12 +345,7 @@ class LifecyclePolicy:
 @dataclass(frozen=True)
 class SecurityPolicy:
     allow_reserved_inspect: bool = False
-    protected_paths: tuple[str, ...] = (
-        "~/.config/opencode-mcp",
-        "~/.gemini/config",
-        "~/.ssh",
-        "~/.gnupg",
-    )
+    protected_paths: tuple[str, ...] = MANDATORY_PROTECTED_PATHS
 
 
 @dataclass(frozen=True)
@@ -459,6 +557,45 @@ def _parse_score_map(raw_map: Any, allowed_keys: tuple[str, ...], name: str) -> 
     return out
 
 
+def _warn_unknown_keys(
+    table: dict[str, Any],
+    allowed: frozenset[str],
+    section_label: str,
+    warnings: list[str],
+) -> None:
+    """Append non-fatal warnings for unknown keys inside a policy TOML table."""
+    for key in table:
+        if key not in allowed:
+            warnings.append(f"Unknown key ignored in [{section_label}]: {key}")
+
+
+def _normalize_protected_key(raw_path: str) -> str:
+    """Expand tilde and normalize path for protected-path deduplication checks."""
+    expanded = os.path.expanduser(raw_path.strip())
+    return os.path.normpath(os.path.realpath(expanded))
+
+
+def _merge_protected_paths(configured_paths: tuple[str, ...]) -> tuple[str, ...]:
+    """Always union MANDATORY_PROTECTED_PATHS with user-configured paths, preserving order and ~ forms."""
+    merged: list[str] = []
+    seen_norms: list[str] = []
+    for raw_p in (*MANDATORY_PROTECTED_PATHS, *configured_paths):
+        cleaned = raw_p.strip()
+        if not cleaned:
+            continue
+        if len(cleaned) > 1:
+            cleaned = cleaned.rstrip("/") or cleaned
+        norm = _normalize_protected_key(cleaned)
+        covered = any(
+            norm == ex or norm.startswith(ex if ex == os.sep else ex + os.sep)
+            for ex in seen_norms
+        )
+        if not covered:
+            merged.append(cleaned)
+            seen_norms.append(norm)
+    return tuple(merged)
+
+
 def parse_and_validate_policy(raw: dict[str, Any]) -> RoutingPolicyConfig:
     """Validate parsed TOML dict into an immutable RoutingPolicyConfig."""
     if not isinstance(raw, dict):
@@ -467,14 +604,14 @@ def parse_and_validate_policy(raw: dict[str, Any]) -> RoutingPolicyConfig:
     version = _as_int(raw.get("version", 1), "version", minimum=1, maximum=2)
     warnings: list[str] = []
 
-    known_top = {"version", "defaults", "lifecycle", "security", "providers", "roles", "styles", "models"}
     for key in raw:
-        if key not in known_top:
+        if key not in ALLOWED_TOP_KEYS:
             warnings.append(f"Unknown top-level section ignored: {key}")
 
     d_raw = raw.get("defaults") or {}
     if not isinstance(d_raw, dict):
         raise ValueError("[defaults] must be a table")
+    _warn_unknown_keys(d_raw, ALLOWED_DEFAULTS_KEYS, "defaults", warnings)
     quota_unknown_mode = str(d_raw.get("quota_unknown_mode", "degrade")).strip()
     if quota_unknown_mode not in VALID_QUOTA_UNKNOWN_MODES:
         raise ValueError(f"defaults.quota_unknown_mode invalid: {quota_unknown_mode!r}")
@@ -535,6 +672,7 @@ def parse_and_validate_policy(raw: dict[str, Any]) -> RoutingPolicyConfig:
     l_raw = raw.get("lifecycle") or {}
     if not isinstance(l_raw, dict):
         raise ValueError("[lifecycle] must be a table")
+    _warn_unknown_keys(l_raw, ALLOWED_LIFECYCLE_KEYS, "lifecycle", warnings)
     default_wall = _as_int(l_raw.get("default_wall_timeout_seconds", 1800), "lifecycle.default_wall_timeout_seconds", 10, 86400)
     max_wall = _as_int(l_raw.get("max_wall_timeout_seconds", 7200), "lifecycle.max_wall_timeout_seconds", default_wall, 86400)
     lifecycle = LifecyclePolicy(
@@ -552,12 +690,11 @@ def parse_and_validate_policy(raw: dict[str, Any]) -> RoutingPolicyConfig:
     s_raw = raw.get("security") or {}
     if not isinstance(s_raw, dict):
         raise ValueError("[security] must be a table")
+    _warn_unknown_keys(s_raw, ALLOWED_SECURITY_KEYS, "security", warnings)
+    configured_protected = _as_str_tuple(s_raw.get("protected_paths"), "security.protected_paths")
     security = SecurityPolicy(
         allow_reserved_inspect=_as_bool(s_raw.get("allow_reserved_inspect", False), "security.allow_reserved_inspect"),
-        protected_paths=_as_str_tuple(
-            s_raw.get("protected_paths", ["~/.config/opencode-mcp", "~/.gemini/config", "~/.ssh", "~/.gnupg"]),
-            "security.protected_paths",
-        ),
+        protected_paths=_merge_protected_paths(configured_protected),
     )
 
     p_raw = raw.get("providers") or {}
@@ -567,6 +704,7 @@ def parse_and_validate_policy(raw: dict[str, Any]) -> RoutingPolicyConfig:
     for pid, pval in p_raw.items():
         if not isinstance(pval, dict):
             raise ValueError(f"[providers.{pid}] must be a table")
+        _warn_unknown_keys(pval, ALLOWED_PROVIDER_KEYS, f"providers.{pid}", warnings)
         bmode = str(pval.get("billing_mode", "flat")).strip()
         if bmode not in VALID_BILLING_MODES:
             raise ValueError(f"providers.{pid}.billing_mode invalid: {bmode!r}")
@@ -577,6 +715,7 @@ def parse_and_validate_policy(raw: dict[str, Any]) -> RoutingPolicyConfig:
         for idx, w in enumerate(raw_windows):
             if not isinstance(w, dict):
                 raise ValueError(f"providers.{pid}.discount_windows[{idx}] must be a table")
+            _warn_unknown_keys(w, ALLOWED_DISCOUNT_WINDOW_KEYS, f"providers.{pid}.discount_windows[{idx}]", warnings)
             tz_name = str(w.get("tz", "Asia/Seoul")).strip()
             try:
                 ZoneInfo(tz_name)
@@ -619,6 +758,7 @@ def parse_and_validate_policy(raw: dict[str, Any]) -> RoutingPolicyConfig:
     for rname, rval in r_raw.items():
         if not isinstance(rval, dict):
             raise ValueError(f"[roles.{rname}] must be a table")
+        _warn_unknown_keys(rval, ALLOWED_ROLE_KEYS, f"roles.{rname}", warnings)
         def_agent = str(rval.get("default_agent", "plan")).strip()
         if def_agent not in VALID_AGENTS:
             raise ValueError(f"roles.{rname}.default_agent invalid: {def_agent!r}")
@@ -687,6 +827,7 @@ def parse_and_validate_policy(raw: dict[str, Any]) -> RoutingPolicyConfig:
     for sname, sval in st_raw.items():
         if not isinstance(sval, dict):
             raise ValueError(f"[styles.{sname}] must be a table")
+        _warn_unknown_keys(sval, ALLOWED_STYLE_KEYS, f"styles.{sname}", warnings)
         styles[sname.lower()] = StylePolicy(
             style_name=sname.lower(),
             personality_weights=_parse_weight_map(
@@ -720,6 +861,7 @@ def parse_and_validate_policy(raw: dict[str, Any]) -> RoutingPolicyConfig:
             raise ValueError(f"Model key must be '<provider>/<id>': {mkey!r}")
         if not isinstance(mval, dict):
             raise ValueError(f"[models.{mkey}] must be a table")
+        _warn_unknown_keys(mval, ALLOWED_MODEL_KEYS, f"models.{mkey}", warnings)
         zdr_val = mval.get("zdr")
         if zdr_val is not None and not isinstance(zdr_val, bool):
             raise ValueError(f"models.{mkey}.zdr must be boolean")
@@ -1189,7 +1331,7 @@ def classify_failure(
         cooldown_seconds = 21600
     elif re.search(r"context (length|window).*(exceed|too long)|maximum context|prompt is too long", haystack):
         err_class = "CONTEXT_OVERFLOW"
-    elif re.search(r"invalid.*(api key|token)|unauthor|401|credential", haystack):
+    elif re.search(r"invalid.*(api key|token)|unauthor|\b401\b|credential", haystack):
         err_class = "AUTH_INVALID"
     elif re.search(r"model.*(not found|not available|unsupported|disabled)|no such model", haystack):
         err_class = "MODEL_UNAVAILABLE"
@@ -1205,17 +1347,17 @@ def classify_failure(
         retryable = True
         cooldown_scope = "provider"
         cooldown_seconds = max(300, int((retry_after_ms or 900000) / 1000))
-    elif re.search(r"free[- ]limit|quota|credit|balance|exhausted|payment required|402|insufficient", haystack):
+    elif re.search(r"free[- ]limit|quota|credit|balance|exhausted|payment required|\b402\b|insufficient", haystack):
         err_class = "QUOTA_EXHAUSTED"
         retryable = True
         cooldown_scope = "provider"
         cooldown_seconds = max(300, int((retry_after_ms or 900000) / 1000))
-    elif re.search(r"rate limit|too many requests|429|concurren|overload", haystack):
+    elif re.search(r"rate limit|too many requests|\b429\b|concurren|overload", haystack):
         err_class = "RATE_LIMITED"
         retryable = True
         cooldown_scope = "provider"
         cooldown_seconds = max(30, min(300, int((retry_after_ms or 60000) / 1000)))
-    elif re.search(r"50[0234]|service unavailable|bad gateway|connection reset|timed out|temporary failure", haystack):
+    elif re.search(r"\b50[0234]\b|service unavailable|bad gateway|connection reset|timed out|temporary failure", haystack):
         err_class = "PROVIDER_UNAVAILABLE"
         retryable = True
         cooldown_scope = "provider"
@@ -1606,13 +1748,13 @@ def infer_role_and_style(
 
     inferred_style: str | None = None
     if cleaned_prompt:
-        best_shits = 0
+        best_hits = 0
         for sname, pat in _STYLE_PATTERNS:
             if sname not in available_styles:
                 continue
             hits = len(pat.findall(cleaned_prompt))
-            if hits > best_shits:
-                best_shits = hits
+            if hits > best_hits:
+                best_hits = hits
                 inferred_style = sname
 
     return inferred_role, inferred_style

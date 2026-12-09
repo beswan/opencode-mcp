@@ -9,12 +9,12 @@ import datetime
 import json
 import os
 import random
-import tempfile
 import unittest
 
 import aa_sync
 import policy
 import server
+from test_helpers import IsolatedEnvMixin
 from test_v3_aa_routing import _full_v3_catalog
 
 
@@ -56,17 +56,13 @@ def _full_v5_catalog() -> list[policy.CatalogModel]:
     ]
 
 
-class ConditionalDiversityAndScorecardTests(unittest.TestCase):
+class ConditionalDiversityAndScorecardTests(IsolatedEnvMixin, unittest.TestCase):
     """Verify v0.5.0 scorecard visibility, quota neutrality, and conditional diversity."""
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.policy_path = os.path.join(self.tmpdir.name, "routing_policy.toml")
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "routing_policy.example.toml"), "rb") as src:
+        super().setUp()
+        with open(self.policy_path, "rb") as src:
             self.base_toml = src.read()
-        with open(self.policy_path, "wb") as dst:
-            dst.write(self.base_toml)
-        os.chmod(self.policy_path, 0o600)
 
         self.store = policy.PolicyStore(path=self.policy_path)
         self.catalog = _full_v5_catalog()
@@ -99,7 +95,7 @@ class ConditionalDiversityAndScorecardTests(unittest.TestCase):
                 return self.outer.usage_snap
 
         self.cooldowns = policy.RuntimeCooldownStore()
-        self.aa_path = os.path.join(self.tmpdir.name, "aa_benchmarks.json")
+        self.aa_path = self.aa_cache_path
         self.aa_store = aa_sync.AABenchmarkStore(path=self.aa_path)
         self.router = policy.PolicyRouter(
             self.store,
@@ -109,9 +105,6 @@ class ConditionalDiversityAndScorecardTests(unittest.TestCase):
             aa_store=self.aa_store,
         )
         self.day_utc = datetime.datetime(2026, 12, 5, 5, 0, tzinfo=datetime.timezone.utc)
-
-    def tearDown(self) -> None:
-        self.tmpdir.cleanup()
 
     def test_manager_scorecard_hides_disabled_by_default_and_exposes_role_leaders(self) -> None:
         active = self.router.describe_models(role="coding")
@@ -138,27 +131,32 @@ class ConditionalDiversityAndScorecardTests(unittest.TestCase):
         # Verify ToolHandlers.handle_opencode_models exposes concise scorecard even with details=False
         runner = server.OpenCodeRunner()
         locks = server.SessionLockRegistry()
-        handlers = server.ToolHandlers(
-            runner,
-            locks,
-            policy_store=self.store,
-            policy_router=self.router,
-            aa_store=self.aa_store,
+        handlers = self.track_workers(
+            server.ToolHandlers(
+                runner,
+                locks,
+                policy_store=self.store,
+                policy_router=self.router,
+                aa_store=self.aa_store,
+            )
         )
-        out_default = handlers.handle_opencode_models({"role": "coding", "count": 4}, server.InFlightRequest(1))
-        self.assertIn("Role Leaders:", out_default["text"])
-        self.assertIn("task(", out_default["text"])
-        self.assertIn("pers(", out_default["text"])
-        self.assertIn("role_leaders", out_default["structured"])
-        self.assertEqual(len(out_default["structured"]["batch_preview"]), 4)
-        self.assertTrue(
-            all(b["selection_strategy"] == "deterministic" for b in out_default["structured"]["batch_preview"])
-        )
+        try:
+            out_default = handlers.handle_opencode_models({"role": "coding", "count": 4}, server.InFlightRequest(1))
+            self.assertIn("Role Leaders:", out_default["text"])
+            self.assertIn("task(", out_default["text"])
+            self.assertIn("pers(", out_default["text"])
+            self.assertIn("role_leaders", out_default["structured"])
+            self.assertEqual(len(out_default["structured"]["batch_preview"]), 4)
+            self.assertTrue(
+                all(b["selection_strategy"] == "deterministic" for b in out_default["structured"]["batch_preview"])
+            )
 
-        out_review = handlers.handle_opencode_models({"role": "review", "count": 4}, server.InFlightRequest(2))
-        self.assertTrue(
-            all(b["diversify_active"] and b["selection_strategy"] == "proportional" for b in out_review["structured"]["batch_preview"])
-        )
+            out_review = handlers.handle_opencode_models({"role": "review", "count": 4}, server.InFlightRequest(2))
+            self.assertTrue(
+                all(b["diversify_active"] and b["selection_strategy"] == "proportional" for b in out_review["structured"]["batch_preview"])
+            )
+        finally:
+            handlers.workers.shutdown()
 
     def test_quota_neutral_scoring_ignores_remaining_percent_but_blocks_limited(self) -> None:
         sel_low = self.router.select(

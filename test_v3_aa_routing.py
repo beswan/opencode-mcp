@@ -7,13 +7,12 @@ from __future__ import annotations
 import datetime
 import json
 import os
-import tempfile
 import textwrap
 import unittest
 
 import aa_sync
 import policy
-import server
+from test_helpers import IsolatedEnvMixin
 from test_v2 import _sample_catalog
 
 
@@ -35,7 +34,7 @@ def _full_v3_catalog() -> list[policy.CatalogModel]:
     return items
 
 
-class AASyncAndNormalizationTests(unittest.TestCase):
+class AASyncAndNormalizationTests(IsolatedEnvMixin, unittest.TestCase):
     """Test Next.js RSC parsing pitfalls, PersonalityBench pointer resolution, and shrinkage."""
 
     def test_parse_model_page_ignores_comparison_chart_leader(self) -> None:
@@ -159,17 +158,13 @@ class AASyncAndNormalizationTests(unittest.TestCase):
         self.assertEqual(prof_strong["personality_scores"]["organization"], 52.0)
 
 
-class MultiCriteriaRoutingTests(unittest.TestCase):
+class MultiCriteriaRoutingTests(IsolatedEnvMixin, unittest.TestCase):
     """Test multi-role diversity, style presets, prompt inference, load spreading, and v1 compat."""
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.policy_path = os.path.join(self.tmpdir.name, "routing_policy.toml")
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "routing_policy.example.toml"), "rb") as src:
+        super().setUp()
+        with open(self.policy_path, "rb") as src:
             self.v2_toml = src.read()
-        with open(self.policy_path, "wb") as dst:
-            dst.write(self.v2_toml)
-        os.chmod(self.policy_path, 0o600)
 
         self.store = policy.PolicyStore(path=self.policy_path)
         self.catalog = _full_v3_catalog()
@@ -202,7 +197,7 @@ class MultiCriteriaRoutingTests(unittest.TestCase):
                 return self.outer.usage_snap
 
         self.cooldowns = policy.RuntimeCooldownStore()
-        self.aa_store = aa_sync.AABenchmarkStore(path=os.path.join(self.tmpdir.name, "aa_benchmarks.json"))
+        self.aa_store = aa_sync.AABenchmarkStore(path=self.aa_cache_path)
         self.router = policy.PolicyRouter(
             self.store,
             _StubCatalog(self.catalog),
@@ -211,9 +206,6 @@ class MultiCriteriaRoutingTests(unittest.TestCase):
             aa_store=self.aa_store,
         )
         self.day_utc = datetime.datetime(2026, 12, 5, 5, 0, tzinfo=datetime.timezone.utc)
-
-    def tearDown(self) -> None:
-        self.tmpdir.cleanup()
 
     def test_role_diversification_picks_distinct_specialists(self) -> None:
         roles_to_check = ("coding", "terminal", "research", "review", "fast", "multimodal")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight, robust Stdio MCP server (v0.6.0) wrapping the local OpenCode CLI."""
+"""Lightweight, robust Stdio MCP server (v0.6.2) wrapping the local OpenCode CLI."""
 
 from __future__ import annotations
 
@@ -28,9 +28,8 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 import aa_sync as aa_sync_mod
-import policy as policy_mod
 import workers as workers_mod
-from aa_sync import AABenchmarkStore
+from aa_sync import AABenchmarkStore, AASyncError
 from policy import (
     CatalogAdapter,
     OpenCodeExecutionError,
@@ -38,19 +37,20 @@ from policy import (
     PolicyRouter,
     PolicyStore,
     RuntimeCooldownStore,
+    SecurityPolicy,
     UsageAdapter,
     VALID_TIERS,
     active_provider_discounts,
     classify_failure,
 )
+from version import VERSION
 from workers import (
     MAX_OUTPUT_BYTES,
-    RESERVED_SESSION_PREFIX,
+    SAFE_ID_RE,
     WorkerExecutionError,
     WorkerRegistry,
     format_error_message,
     is_git_repo,
-    parse_run_events,
     redact_deep,
     redact_secrets,
     validate_safe_session_id,
@@ -59,7 +59,7 @@ from workers import (
 )
 
 SERVER_NAME = "opencode-mcp"
-SERVER_VERSION = "v0.6.0"
+SERVER_VERSION = VERSION
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
@@ -116,11 +116,19 @@ class RotatingLogger:
                 log_dir = os.path.dirname(self._log_path)
                 if log_dir:
                     os.makedirs(log_dir, mode=0o700, exist_ok=True)
+                    try:
+                        os.chmod(log_dir, 0o700)
+                    except OSError:
+                        pass
                 if os.path.exists(self._log_path) and os.path.getsize(self._log_path) >= MAX_LOG_BYTES:
                     bak_path = f"{self._log_path}.bak"
                     os.replace(self._log_path, bak_path)
                 fd = os.open(self._log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
                 try:
+                    try:
+                        os.chmod(self._log_path, 0o600)
+                    except OSError:
+                        pass
                     os.write(fd, line.encode("utf-8"))
                 finally:
                     os.close(fd)
@@ -563,16 +571,25 @@ def _check_allowed_roots(target_path: str) -> None:
     )
 
 
-def _check_protected_paths(work_dir: str, agent: str, protected_paths: tuple[str, ...]) -> None:
-    if agent not in ("build", "general"):
-        return
-    real_dir = os.path.realpath(work_dir)
+def _check_protected_paths(target_path: str, cfg: Any = None) -> None:
+    protected_paths = (
+        cfg.security.protected_paths
+        if (
+            cfg is not None
+            and getattr(cfg, "security", None) is not None
+            and getattr(cfg.security, "protected_paths", None) is not None
+        )
+        else SecurityPolicy().protected_paths
+    )
+    real_target = os.path.realpath(os.path.expanduser(target_path))
     for p in protected_paths:
+        if not str(p).strip():
+            continue
         real_p = os.path.realpath(os.path.expanduser(p))
-        if real_dir == real_p or real_dir.startswith(real_p + os.sep):
+        if real_target == real_p or real_target.startswith(real_p + os.sep):
             raise OpenCodeExecutionError(
-                f"Cannot launch write-capable agent '{agent}' inside protected path '{work_dir}'. Use `plan` or choose a workspace directory.",
-                {"code": "protected_path_blocked", "directory": work_dir},
+                f"Access to protected path '{target_path}' is blocked by security policy.",
+                {"code": "protected_path_blocked", "path": target_path},
             )
 
 
@@ -588,6 +605,12 @@ def _as_bool_strict(val: Any, name: str) -> bool:
     if not isinstance(val, bool):
         raise OpenCodeExecutionError(f"`{name}` must be boolean.", {"code": "invalid_args"})
     return val
+
+
+def _optional_bool_arg(args: dict[str, Any], key: str, default: Any = False) -> Any:
+    if key in args and args[key] is not None:
+        return _as_bool_strict(args[key], key)
+    return default
 
 
 def _format_git_summary_brief(snap: dict[str, Any]) -> str:
@@ -646,7 +669,7 @@ def _compact_worker_summary_lines(w: dict[str, Any]) -> list[str]:
 
 
 class ToolHandlers:
-    """Implements the 5 MCP tools exposed by opencode-mcp v0.6.0."""
+    """Implements the 5 MCP tools exposed by opencode-mcp v0.6.2."""
 
     def __init__(
         self,
@@ -903,14 +926,14 @@ class ToolHandlers:
         if session_id is not None:
             session_id = validate_safe_session_id(session_id)
 
-        fork = bool(args.get("fork", False))
+        fork = _optional_bool_arg(args, "fork", False)
         if fork and not session_id:
             raise OpenCodeExecutionError(
                 "`fork=true` requires an existing `session_id` to fork from.",
                 {"code": "invalid_args"},
             )
 
-        worktree = bool(args.get("worktree", False))
+        worktree = _optional_bool_arg(args, "worktree", False)
         worktree_name = args.get("worktree_name")
         if worktree_name is not None:
             if not isinstance(worktree_name, str) or not worktree_name.strip():
@@ -935,7 +958,9 @@ class ToolHandlers:
                 f"Directory does not exist: {work_dir}",
                 {"code": "invalid_directory", "directory": work_dir},
             )
+        cfg = self._safe_get_policy()
         _check_allowed_roots(work_dir)
+        _check_protected_paths(work_dir, cfg)
 
         files_arg = args.get("files") or []
         if not isinstance(files_arg, list) or not all(isinstance(f, str) for f in files_arg):
@@ -944,13 +969,15 @@ class ToolHandlers:
         for fpath in files_arg:
             expanded = os.path.expanduser(fpath.strip())
             candidate = expanded if os.path.isabs(expanded) else os.path.abspath(os.path.join(work_dir, expanded))
-            if not os.path.isfile(candidate):
+            real_candidate = os.path.realpath(candidate)
+            _check_allowed_roots(real_candidate)
+            _check_protected_paths(real_candidate, cfg)
+            if not os.path.isfile(real_candidate):
                 raise OpenCodeExecutionError(
                     f"Attached file does not exist: {fpath} (resolved: {candidate})",
                     {"code": "file_not_found", "file": fpath},
                 )
-            _check_allowed_roots(candidate)
-            resolved_files.append(candidate)
+            resolved_files.append(real_candidate)
 
         untrusted_context = args.get("untrusted_context")
         if untrusted_context is not None and not isinstance(untrusted_context, str):
@@ -1008,22 +1035,17 @@ class ToolHandlers:
             elif not isinstance(exclude_providers, list) or not all(isinstance(x, str) for x in exclude_providers):
                 raise OpenCodeExecutionError("`exclude_providers` must be an array of strings.", {"code": "invalid_args"})
 
-        allow_shared_working_tree = (
-            _as_bool_strict(args["allow_shared_working_tree"], "allow_shared_working_tree")
-            if ("allow_shared_working_tree" in args and args["allow_shared_working_tree"] is not None)
-            else False
-        )
+        allow_shared_working_tree = _optional_bool_arg(args, "allow_shared_working_tree", False)
 
-        thinking = bool(args.get("thinking", False))
-        archived = bool(args.get("archived", True))
-        run_in_background = bool(args.get("run_in_background", False))
-        strict_variant = bool(args.get("strict_variant", False))
-        allow_payg = bool(args.get("allow_payg", False))
-        auto_fallback = bool(args.get("auto_fallback", False))
-        zdr_only = args.get("zdr_only")
-        if zdr_only is not None and not isinstance(zdr_only, bool):
-            raise OpenCodeExecutionError("`zdr_only` must be boolean.", {"code": "invalid_args"})
-        diversify = _as_bool_strict(args["diversify"], "diversify") if ("diversify" in args and args["diversify"] is not None) else None
+        thinking = _optional_bool_arg(args, "thinking", False)
+        archived = _optional_bool_arg(args, "archived", True)
+        run_in_background = _optional_bool_arg(args, "run_in_background", False)
+        strict_variant = _optional_bool_arg(args, "strict_variant", False)
+        allow_payg = _optional_bool_arg(args, "allow_payg", False)
+        auto_fallback = _optional_bool_arg(args, "auto_fallback", False)
+        zdr_only = _optional_bool_arg(args, "zdr_only", None)
+        diversify = _optional_bool_arg(args, "diversify", None)
+        inject_context = _optional_bool_arg(args, "inject_context", None)
 
         group = args.get("group")
         if group is not None and not isinstance(group, str):
@@ -1139,7 +1161,7 @@ class ToolHandlers:
                     warnings.append("Downgraded agent to `plan` (read-only) because `untrusted_context` was provided.")
                 final_prompt = f"{prompt.rstrip()}\n\n{_wrap_untrusted(untrusted_context)}"
 
-            _check_protected_paths(work_dir, effective_agent, policy_cfg.security.protected_paths)
+            _check_protected_paths(work_dir, policy_cfg)
 
             if (
                 effective_agent == "build"
@@ -1156,9 +1178,7 @@ class ToolHandlers:
                 )
 
             # Inject [Worker Context] header when acting as orchestrated subagent or explicitly requested
-            should_inject = args.get("inject_context")
-            if should_inject is None:
-                should_inject = bool(role or run_in_background or group_clean)
+            should_inject = bool(role or run_in_background or group_clean) if inject_context is None else inject_context
             if should_inject and not session_id:
                 header = _build_worker_context_header(
                     model=selection["model"],
@@ -1385,17 +1405,9 @@ class ToolHandlers:
                 "`action` must be one of: status, wait, list, send, interrupt, kill, diff, cleanup",
                 {"code": "invalid_args"},
             )
-        blind = bool(args.get("blind", False))
-        compact = (
-            _as_bool_strict(args["compact"], "compact")
-            if ("compact" in args and args["compact"] is not None)
-            else False
-        )
-        only_completed = (
-            _as_bool_strict(args["only_completed"], "only_completed")
-            if ("only_completed" in args and args["only_completed"] is not None)
-            else False
-        )
+        blind = _optional_bool_arg(args, "blind", False)
+        compact = _optional_bool_arg(args, "compact", False)
+        only_completed = _optional_bool_arg(args, "only_completed", False)
         group = args.get("group")
         group_clean = group.strip() if isinstance(group, str) and group.strip() else None
 
@@ -1560,16 +1572,8 @@ class ToolHandlers:
             return {"text": "\n".join(lines), "structured": {"action": "diff", **diff_res}}
 
         if action == "cleanup":
-            force = (
-                _as_bool_strict(args["force"], "force")
-                if ("force" in args and args["force"] is not None)
-                else False
-            )
-            delete_branch = (
-                _as_bool_strict(args["delete_branch"], "delete_branch")
-                if ("delete_branch" in args and args["delete_branch"] is not None)
-                else True
-            )
+            force = _optional_bool_arg(args, "force", False)
+            delete_branch = _optional_bool_arg(args, "delete_branch", True)
             clean_res = self.workers.cleanup_worker_worktree(wid, force=force, delete_branch=delete_branch)
             msg = (
                 f"Cleaned up worktree for {wid}: dir={clean_res['worktree_directory']}, "
@@ -1608,9 +1612,9 @@ class ToolHandlers:
     def handle_opencode_models(self, args: dict[str, Any], in_flight: InFlightRequest) -> dict[str, Any]:
         provider_filter = (args.get("provider") or "").strip().lower()
         search_filter = (args.get("search") or "").strip().lower()
-        refresh = bool(args.get("refresh", False))
-        refresh_benchmarks = bool(args.get("refresh_benchmarks", False))
-        details_flag = bool(args.get("details", False))
+        refresh = _optional_bool_arg(args, "refresh", False)
+        refresh_benchmarks = _optional_bool_arg(args, "refresh_benchmarks", False)
+        details_flag = _optional_bool_arg(args, "details", False)
         role = args.get("role")
         style = args.get("style")
         if style is not None:
@@ -1620,15 +1624,9 @@ class ToolHandlers:
                     {"code": "invalid_args"},
                 )
             style = style.strip().lower()
-        zdr_only = args.get("zdr_only")
-        if zdr_only is not None and not isinstance(zdr_only, bool):
-            raise OpenCodeExecutionError("`zdr_only` must be boolean.", {"code": "invalid_args"})
-        diversify = _as_bool_strict(args["diversify"], "diversify") if ("diversify" in args and args["diversify"] is not None) else None
-        include_disabled = (
-            _as_bool_strict(args["include_disabled"], "include_disabled")
-            if ("include_disabled" in args and args["include_disabled"] is not None)
-            else False
-        )
+        zdr_only = _optional_bool_arg(args, "zdr_only", None)
+        diversify = _optional_bool_arg(args, "diversify", None)
+        include_disabled = _optional_bool_arg(args, "include_disabled", False)
         count = max(1, min(16, _as_int_strict(args.get("count", 1), "count")))
 
         benchmark_sync = None
@@ -1782,6 +1780,7 @@ class ToolHandlers:
                 {"code": "invalid_directory", "directory": work_dir},
             )
         _check_allowed_roots(work_dir)
+        _check_protected_paths(work_dir, self._safe_get_policy())
 
         limit = max(1, min(100, _as_int_strict(args.get("limit", 20), "limit")))
 
@@ -1823,7 +1822,7 @@ class ToolHandlers:
         session_id = session_id.strip()
 
         if action == "delete":
-            validate_session_not_reserved(session_id)
+            session_id = validate_safe_session_id(session_id)
             res = self.runner.run_cmd(
                 ["session", "delete", session_id],
                 cwd=work_dir,
@@ -1842,13 +1841,18 @@ class ToolHandlers:
             }
 
         # action == "inspect"
+        if not SAFE_ID_RE.fullmatch(session_id):
+            raise OpenCodeExecutionError(
+                "`session_id` must be a non-empty identifier without leading '-'.",
+                {"code": "invalid_args"},
+            )
         cfg = self._safe_get_policy()
         allow_reserved = bool(cfg.security.allow_reserved_inspect) if cfg else False
         if not allow_reserved:
             validate_session_not_reserved(session_id)
 
         res = self.runner.run_cmd(
-            ["session", "export", session_id],
+            ["session", "export", "--sanitize", session_id],
             cwd=work_dir,
             timeout_seconds=30,
             in_flight=in_flight,
@@ -2176,8 +2180,8 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "inactivity_timeout_seconds": {
                     "type": "integer",
                     "minimum": 30,
-                    "maximum": 86400,
-                    "description": "Override true-hang inactivity termination threshold (default 1200s from policy).",
+                    "maximum": 7200,
+                    "description": "Override true-hang inactivity termination threshold in seconds (30..7200, default 1200s from policy; clamped to policy `max_wall_timeout_seconds`).",
                 },
                 "inject_context": {
                     "type": "boolean",
@@ -2593,7 +2597,7 @@ class MCPServer:
                         "structuredContent": outcome["structured"],
                     }
                 )
-            except (OpenCodeExecutionError, PolicyError, WorkerExecutionError) as exc:
+            except (OpenCodeExecutionError, PolicyError, WorkerExecutionError, AASyncError) as exc:
                 result_payload = redact_deep(
                     {
                         "content": [{"type": "text", "text": f"Error: {exc}"}],
@@ -2657,7 +2661,7 @@ class MCPServer:
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                     "instructions": (
-                        "Local OpenCode CLI agent integration (v0.6.0) with Manager-Discretion scorecard, Coordinator controls (`tier`, `provider`, `exclude_providers`), "
+                        f"Local OpenCode CLI agent integration ({VERSION}) with Manager-Discretion scorecard, Coordinator controls (`tier`, `provider`, `exclude_providers`), "
                         "parallel `worktree=true` safety guard, and background `auto_fallback`. Call `opencode_models` to inspect active latest-generation models, "
                         "AA 8-task & 9-personality scores, `role_leaders`, and active discount windows. Parallel/grouped `build` workers in Git repos require `worktree=true` "
                         "(or read-only `plan`/`explore`). Prefer `run_in_background=true` + `auto_fallback=true` when orchestrating alongside Antigravity Swarm, then use "

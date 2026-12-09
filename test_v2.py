@@ -5,7 +5,6 @@ async WorkerRegistry, 160s handover, true hang termination, send queuing, and se
 from __future__ import annotations
 
 import datetime
-import io
 import json
 import os
 import re
@@ -20,7 +19,7 @@ import unittest
 
 import policy
 import server
-import workers
+from test_helpers import IsolatedEnvMixin
 
 
 def _sample_catalog() -> list[policy.CatalogModel]:
@@ -171,17 +170,13 @@ def _sample_catalog() -> list[policy.CatalogModel]:
     ]
 
 
-class PolicyAndRouterTests(unittest.TestCase):
+class PolicyAndRouterTests(IsolatedEnvMixin, unittest.TestCase):
     """Test declarative TOML policy, hot-reload LKG, PAYG confirmation, ZDR, and variants."""
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.policy_path = os.path.join(self.tmpdir.name, "routing_policy.toml")
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "routing_policy.example.toml"), "rb") as src:
+        super().setUp()
+        with open(self.policy_path, "rb") as src:
             self.base_toml = src.read()
-        with open(self.policy_path, "wb") as dst:
-            dst.write(self.base_toml)
-        os.chmod(self.policy_path, 0o600)
 
         self.store = policy.PolicyStore(path=self.policy_path)
         self.catalog = _sample_catalog()
@@ -215,9 +210,6 @@ class PolicyAndRouterTests(unittest.TestCase):
 
         self.cooldowns = policy.RuntimeCooldownStore()
         self.router = policy.PolicyRouter(self.store, _StubCatalog(self.catalog), _StubUsage(self), self.cooldowns)
-
-    def tearDown(self) -> None:
-        self.tmpdir.cleanup()
 
     def test_no_union_types_in_tools_schema(self) -> None:
         def _walk(node) -> None:
@@ -425,13 +417,11 @@ class PolicyAndRouterTests(unittest.TestCase):
         self.assertTrue(st["error"])
 
 
-class AsyncLifecycleAndSecurityTests(unittest.TestCase):
+class AsyncLifecycleAndSecurityTests(IsolatedEnvMixin, unittest.TestCase):
     """Test 160s handover, hang auto-termination, queued send/BLOCKED, and security guards."""
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.policy_path = os.path.join(self.tmpdir.name, "routing_policy.toml")
-        self.state_dir = os.path.join(self.tmpdir.name, "state")
+        super().setUp()
         self.work_dir = os.path.join(self.tmpdir.name, "repo")
         os.makedirs(self.work_dir, exist_ok=True)
         self.pid_file = os.path.join(self.tmpdir.name, "hang_grandchild.pid")
@@ -439,13 +429,11 @@ class AsyncLifecycleAndSecurityTests(unittest.TestCase):
         self.mock_bin = os.path.join(self.tmpdir.name, "mock_opencode.py")
 
         # Write test TOML with default 20s inactivity timeout (specific hang test lowers to 2s)
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "routing_policy.example.toml"), "r", encoding="utf-8") as fh:
+        with open(self.policy_path, "r", encoding="utf-8") as fh:
             toml_text = fh.read()
         toml_text = toml_text.replace("inactivity_timeout_seconds = 1200", "inactivity_timeout_seconds = 20")
         toml_text = toml_text.replace("stall_warn_seconds = 300", "stall_warn_seconds = 10")
-        with open(self.policy_path, "w", encoding="utf-8") as fh:
-            fh.write(toml_text)
-        os.chmod(self.policy_path, 0o600)
+        self.write_policy(toml_text)
 
         mock_code = textwrap.dedent(
             f"""\
@@ -523,38 +511,26 @@ class AsyncLifecycleAndSecurityTests(unittest.TestCase):
         with open(self.mock_bin, "w", encoding="utf-8") as fh:
             fh.write(mock_code)
         os.chmod(self.mock_bin, os.stat(self.mock_bin).st_mode | stat.S_IEXEC)
-
-        self.env_patch = {
-            "OPENCODE_BIN": self.mock_bin,
-            "OPENCODE_MCP_POLICY_FILE": self.policy_path,
-            "OPENCODE_MCP_STATE_DIR": self.state_dir,
-            "OPENCODE_MCP_LOG_FILE": "",
-        }
-        self.orig_env = {k: os.environ.get(k) for k in self.env_patch}
-        os.environ.update(self.env_patch)
+        self.set_env("OPENCODE_BIN", self.mock_bin)
 
     def tearDown(self) -> None:
-        if os.path.exists(self.pid_file):
-            try:
-                with open(self.pid_file, encoding="utf-8") as fh:
-                    os.kill(int(fh.read().strip()), signal.SIGKILL)
-            except Exception:
-                pass
-        for k, v in self.orig_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        os.environ.pop("OPENCODE_MCP_TEST_HANDOVER_SECONDS", None)
-        self.tmpdir.cleanup()
+        try:
+            if os.path.exists(self.pid_file):
+                try:
+                    with open(self.pid_file, encoding="utf-8") as fh:
+                        os.kill(int(fh.read().strip()), signal.SIGKILL)
+                except Exception:
+                    pass
+        finally:
+            super().tearDown()
 
     def _new_handlers(self):
         runner = server.OpenCodeRunner()
         locks = server.SessionLockRegistry()
-        return server.ToolHandlers(runner, locks)
+        return self.track_workers(server.ToolHandlers(runner, locks))
 
     def test_sync_handover_to_background_and_wait(self) -> None:
-        os.environ["OPENCODE_MCP_TEST_HANDOVER_SECONDS"] = "1"
+        self.set_env("OPENCODE_MCP_TEST_HANDOVER_SECONDS", "1")
         h = self._new_handlers()
         try:
             res = h.handle_run(
@@ -677,11 +653,24 @@ class AsyncLifecycleAndSecurityTests(unittest.TestCase):
             )
             self.assertEqual(ok_untr["structured"]["agent"], "plan")
 
-            # Protected path blocks build agent
-            prot_dir = os.path.expanduser("~/.config/opencode-mcp")
-            with self.assertRaises(server.OpenCodeExecutionError) as ctx_prot:
-                h.handle_run({"prompt": "hi", "agent": "build", "directory": prot_dir}, server.InFlightRequest(3))
-            self.assertEqual(ctx_prot.exception.details["code"], "protected_path_blocked")
+            # Protected paths (~/.config/opencode-mcp and ~/.ssh) block build agent via isolated fake HOME
+            fake_home = os.path.join(self.tmpdir.name, "fake_home")
+            prot_cfg = os.path.join(fake_home, ".config", "opencode-mcp")
+            prot_ssh = os.path.join(fake_home, ".ssh")
+            os.makedirs(prot_cfg, exist_ok=True)
+            os.makedirs(prot_ssh, exist_ok=True)
+            orig_home = os.environ.get("HOME")
+            os.environ["HOME"] = fake_home
+            try:
+                for prot_dir in (prot_cfg, prot_ssh):
+                    with self.assertRaises(server.OpenCodeExecutionError) as ctx_prot:
+                        h.handle_run({"prompt": "hi", "agent": "build", "directory": prot_dir}, server.InFlightRequest(3))
+                    self.assertEqual(ctx_prot.exception.details["code"], "protected_path_blocked")
+            finally:
+                if orig_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = orig_home
 
             # Invalid worker_id rejected
             with self.assertRaises(server.OpenCodeExecutionError):
@@ -710,6 +699,10 @@ class AsyncLifecycleAndSecurityTests(unittest.TestCase):
             h.workers.shutdown()
 
 
+@unittest.skipUnless(
+    os.environ.get("OPENCODE_MCP_RUN_LIVE_TESTS") == "1",
+    "Set OPENCODE_MCP_RUN_LIVE_TESTS=1 to run live integration tests",
+)
 class LiveV2IntegrationTests(unittest.TestCase):
     """Live stdio end-to-end test for v2 parallel background workers, blind wait, and health."""
 

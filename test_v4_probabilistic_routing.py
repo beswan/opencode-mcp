@@ -7,31 +7,26 @@ from __future__ import annotations
 import collections
 import concurrent.futures
 import datetime
-import json
 import os
 import random
 import stat
-import tempfile
 import textwrap
 import unittest
 
 import aa_sync
 import policy
 import server
+from test_helpers import IsolatedEnvMixin
 from test_v3_aa_routing import _full_v3_catalog
 
 
-class ProbabilisticRoutingTests(unittest.TestCase):
+class ProbabilisticRoutingTests(IsolatedEnvMixin, unittest.TestCase):
     """Test score-proportional probability calculation, empirical frequency, dedupe, and multi-agent quota."""
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.policy_path = os.path.join(self.tmpdir.name, "routing_policy.toml")
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "routing_policy.example.toml"), "rb") as src:
+        super().setUp()
+        with open(self.policy_path, "rb") as src:
             self.base_toml = src.read()
-        with open(self.policy_path, "wb") as dst:
-            dst.write(self.base_toml)
-        os.chmod(self.policy_path, 0o600)
 
         self.store = policy.PolicyStore(path=self.policy_path)
         self.catalog = list(_full_v3_catalog()) + [
@@ -76,7 +71,7 @@ class ProbabilisticRoutingTests(unittest.TestCase):
                 return self.outer.usage_snap
 
         self.cooldowns = policy.RuntimeCooldownStore()
-        self.aa_store = aa_sync.AABenchmarkStore(path=os.path.join(self.tmpdir.name, "aa_benchmarks.json"))
+        self.aa_store = aa_sync.AABenchmarkStore(path=self.aa_cache_path)
         self.router = policy.PolicyRouter(
             self.store,
             _StubCatalog(self.catalog),
@@ -85,9 +80,6 @@ class ProbabilisticRoutingTests(unittest.TestCase):
             aa_store=self.aa_store,
         )
         self.day_utc = datetime.datetime(2026, 12, 5, 5, 0, tzinfo=datetime.timezone.utc)
-
-    def tearDown(self) -> None:
-        self.tmpdir.cleanup()
 
     def test_exact_score_proportional_sampling_frequencies(self) -> None:
         custom_path = os.path.join(self.tmpdir.name, "exact_prop.toml")
@@ -245,22 +237,14 @@ class ProbabilisticRoutingTests(unittest.TestCase):
         self.assertIn("opencode-go/qwen3.8-flash", sel2["candidate_probabilities"])
 
 
-class ConcurrentCohortEnforcementTests(unittest.TestCase):
+class ConcurrentCohortEnforcementTests(IsolatedEnvMixin, unittest.TestCase):
     """Test atomic pre-start + WorkerRegistry cohort tracking across concurrent ungrouped handle_run calls."""
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.policy_path = os.path.join(self.tmpdir.name, "routing_policy.toml")
-        self.state_dir = os.path.join(self.tmpdir.name, "state")
+        super().setUp()
         self.work_dir = os.path.join(self.tmpdir.name, "workspace")
         os.makedirs(self.work_dir, exist_ok=True)
         self.mock_bin = os.path.join(self.tmpdir.name, "mock_opencode.py")
-
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "routing_policy.example.toml"), "r", encoding="utf-8") as fh:
-            toml_text = fh.read()
-        with open(self.policy_path, "w", encoding="utf-8") as fh:
-            fh.write(toml_text)
-        os.chmod(self.policy_path, 0o600)
 
         mock_code = textwrap.dedent(
             """\
@@ -287,28 +271,12 @@ class ConcurrentCohortEnforcementTests(unittest.TestCase):
         with open(self.mock_bin, "w", encoding="utf-8") as fh:
             fh.write(mock_code)
         os.chmod(self.mock_bin, os.stat(self.mock_bin).st_mode | stat.S_IEXEC)
-
-        self.env_patch = {
-            "OPENCODE_BIN": self.mock_bin,
-            "OPENCODE_MCP_POLICY_FILE": self.policy_path,
-            "OPENCODE_MCP_STATE_DIR": self.state_dir,
-            "OPENCODE_MCP_LOG_FILE": "",
-        }
-        self.orig_env = {k: os.environ.get(k) for k in self.env_patch}
-        os.environ.update(self.env_patch)
-
-    def tearDown(self) -> None:
-        for k, v in self.orig_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        self.tmpdir.cleanup()
+        self.set_env("OPENCODE_BIN", self.mock_bin)
 
     def test_concurrent_ungrouped_workers_enforce_50_percent_lightweight_without_race(self) -> None:
         runner = server.OpenCodeRunner()
         locks = server.SessionLockRegistry()
-        handlers = server.ToolHandlers(runner, locks)
+        handlers = self.track_workers(server.ToolHandlers(runner, locks))
         try:
             def _run_one(idx: int) -> dict:
                 return handlers.handle_run(

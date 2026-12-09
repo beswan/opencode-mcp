@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import atexit
 import fcntl
 import hashlib
 import json
 import os
 import re
 import secrets
-import shutil
 import signal
 import subprocess
 import sys
@@ -25,13 +25,36 @@ WORKTREE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 SAFE_ID_RE = re.compile(r"^[^-\s][A-Za-z0-9_.:-]{0,127}$")
 
 _SECRET_PATTERN = re.compile(
-    r"(?i)\b(Bearer\s+[A-Za-z0-9._\-]{12,}|sk-[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,})\b"
+    r"(?:"
+    r"(?i:\b(?:Bearer\s+[A-Za-z0-9._\-=]{12,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}))"
+    r"|(?i:\b(?:bot)?\d{8,12}:[A-Za-z0-9_-]{30,}\b)"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r")"
 )
+_KV_SECRET_PATTERN = re.compile(
+    r"(?i)"
+    r"(\b(?:[A-Za-z_][A-Za-z0-9_.-]*?)?(?:TOKEN(?!S(?:\b|_))|SECRET(?!S(?:\b|_))|API_?KEY|PASSWORD|PASSWD|PRIVATE_?KEY|AUTH_?KEY)[A-Za-z0-9_.-]*[\"']?[ \t]*[:=][ \t]*)"
+    r"(?:(\\\")[^\r\n\"]*?\\\"|(\\')[^\r\n']*?\\'|([\"'])(?:\\.|(?!\4)[^\r\n])+?\4|(?:(?!(?:\\[nrt\"']))[^\s\"'&;(){}\[\]<>,])+)"
+)
+
+
+def _replace_kv_secret(match: re.Match[str]) -> str:
+    prefix = match.group(1)
+    if match.group(2):
+        return f'{prefix}\\"[REDACTED]\\"'
+    if match.group(3):
+        return f"{prefix}\\'[REDACTED]\\'"
+    quote = match.group(4)
+    if quote:
+        return f"{prefix}{quote}[REDACTED]{quote}"
+    return f"{prefix}[REDACTED]"
 
 
 def redact_secrets(text: str) -> str:
     """Redact common token formats before storing, logging, or returning text."""
-    return _SECRET_PATTERN.sub("[REDACTED]", text)
+    redacted = _SECRET_PATTERN.sub("[REDACTED]", text)
+    return _KV_SECRET_PATTERN.sub(_replace_kv_secret, redacted)
 
 
 def redact_deep(value: Any) -> Any:
@@ -68,7 +91,7 @@ def validate_worker_id(worker_id: str) -> str:
     return worker_id.strip()
 
 
-def validate_safe_session_id(session_id: str) -> str:
+def validate_safe_session_id(session_id: str, allow_reserved: bool = False) -> str:
     if not isinstance(session_id, str):
         raise WorkerExecutionError("`session_id` must be a non-empty string.", {"code": "invalid_args"})
     sid = session_id.strip()
@@ -77,7 +100,8 @@ def validate_safe_session_id(session_id: str) -> str:
             "`session_id` must be a non-empty identifier without leading '-'.",
             {"code": "invalid_args"},
         )
-    validate_session_not_reserved(sid)
+    if not allow_reserved:
+        validate_session_not_reserved(sid)
     return sid
 
 
@@ -219,8 +243,8 @@ def parse_run_events(stdout_text: str) -> dict[str, Any]:
                 reasoning_parts.append(rtxt)
         elif etype == "tool_use":
             state = part.get("state") if isinstance(part.get("state"), dict) else {}
-            tool_name = str(part.get("tool") or state.get("title") or "tool")
-            status = str(state.get("status") or "unknown")
+            tool_name = redact_secrets(str(part.get("tool") or state.get("title") or "tool"))
+            status = redact_secrets(str(state.get("status") or "unknown"))
             summary = _summarize_tool_input(state.get("input"))
             tools_used.append({"tool": tool_name, "status": status, "summary": summary})
         elif etype == "step_finish":
@@ -240,17 +264,17 @@ def parse_run_events(stdout_text: str) -> dict[str, Any]:
                 tokens["cache_write"] += int(cache.get("write") or 0)
         elif etype == "error":
             err = obj.get("error") if isinstance(obj.get("error"), dict) else {}
-            err_type = str(err.get("type") or "error")
+            err_type = redact_secrets(str(err.get("type") or "error"))
             err_msg = redact_secrets(str(err.get("message") or obj.get("message") or err or "Unknown error"))
-            errors.append({"type": err_type, "message": err_msg, "raw": redact_secrets(line[:400])})
+            errors.append({"type": err_type, "message": err_msg, "raw": redact_secrets(line)[:400]})
 
     return {
         "session_id": session_id,
-        "text": "\n".join(text_parts).strip(),
-        "reasoning": "\n\n".join(reasoning_parts).strip(),
+        "text": redact_secrets("\n".join(text_parts).strip()),
+        "reasoning": redact_secrets("\n\n".join(reasoning_parts).strip()),
         "tools_used": tools_used,
         "errors": errors,
-        "non_json": "\n".join(non_json_lines).strip(),
+        "non_json": redact_secrets("\n".join(non_json_lines).strip()),
         "finish_reasons": finish_reasons,
         "cost": total_cost,
         "tokens": tokens,
@@ -472,6 +496,31 @@ class SessionFileLock:
         t_lock.release()
 
 
+_DETACHED_LOCK = threading.Lock()
+_DETACHED_PROCS: list[subprocess.Popen[bytes]] = []
+
+
+def _prune_detached_procs() -> None:
+    with _DETACHED_LOCK:
+        _DETACHED_PROCS[:] = [p for p in _DETACHED_PROCS if p.poll() is None]
+
+
+def _track_detached_proc(proc: subprocess.Popen[bytes]) -> None:
+    with _DETACHED_LOCK:
+        _DETACHED_PROCS[:] = [p for p in _DETACHED_PROCS if p.poll() is None]
+        if proc.poll() is None:
+            _DETACHED_PROCS.append(proc)
+
+
+@atexit.register
+def _release_detached_procs_at_exit() -> None:
+    with _DETACHED_LOCK:
+        for proc in _DETACHED_PROCS:
+            if proc.poll() is None:
+                proc._child_created = False
+        _DETACHED_PROCS.clear()
+
+
 class WorkerRegistry:
     """Manages sync/async OpenCode workers, spools, hang watchdogs, queues, and reconcile."""
 
@@ -510,6 +559,8 @@ class WorkerRegistry:
         self._workers: dict[str, dict[str, Any]] = {}
         self._turn_events: dict[str, threading.Event] = {}
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
+        self._wait_threads: dict[str, threading.Thread] = {}
+        self._finalizing: set[str] = set()
         self._fallback_hooks: dict[str, tuple[Callable[[str, str, list[str]], dict[str, Any] | None], int]] = {}
         self._stop_event = threading.Event()
         self._last_gc_at = 0.0
@@ -895,20 +946,40 @@ class WorkerRegistry:
         cancel_event: threading.Event | None,
         append_spool: bool,
     ) -> None:
+        with self._lock:
+            rec = self._workers.get(wid)
+            if rec is None:
+                raise WorkerExecutionError(f"Worker '{wid}' not found.", {"code": "not_found", "worker_id": wid})
+            stdout_path = rec["stdout_path"]
+            stderr_path = rec["stderr_path"]
+
         binary = self._binary_resolver()
         env = self._env_builder()
         flock_handle: tuple[str, int, threading.Lock] | None = None
         if session_id_for_lock:
             flock_handle = self.session_flock.acquire(session_id_for_lock, cancel_event=cancel_event)
 
+        flags = os.O_CREAT | os.O_WRONLY | (os.O_APPEND if append_spool else os.O_TRUNC)
+        fd_out = -1
+        fd_err = -1
         try:
+            fd_out = os.open(stdout_path, flags, 0o600)
+            try:
+                os.fchmod(fd_out, 0o600)
+            except OSError:
+                pass
+            fd_err = os.open(stderr_path, flags, 0o600)
+            try:
+                os.fchmod(fd_err, 0o600)
+            except OSError:
+                pass
             proc = subprocess.Popen(
                 [binary, *cli_args],
                 cwd=work_dir,
                 env=env,
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdout=fd_out,
+                stderr=fd_err,
                 start_new_session=True,
             )
         except Exception as exc:
@@ -917,363 +988,576 @@ class WorkerRegistry:
                 f"Failed to start opencode subprocess: {exc}",
                 {"code": "spawn_failed"},
             ) from exc
+        finally:
+            if fd_out >= 0:
+                try:
+                    os.close(fd_out)
+                except OSError:
+                    pass
+            if fd_err >= 0:
+                try:
+                    os.close(fd_err)
+                except OSError:
+                    pass
 
         stat_info = read_proc_stat(proc.pid)
         proc_starttime = stat_info[1] if stat_info else None
+        init_out_size, init_err_size, init_mtime = self._stat_spools(stdout_path, stderr_path)
 
         with self._lock:
             rec = self._workers[wid]
             rec["pid"] = proc.pid
             rec["proc_starttime"] = proc_starttime
             rec["state"] = "RUNNING"
+            rec["stdout_bytes"] = init_out_size
+            rec["stderr_bytes"] = init_err_size
+            if init_mtime > float(rec.get("last_activity_at") or 0.0):
+                rec["last_activity_at"] = init_mtime
             self._procs[wid] = proc
             ev = self._turn_events.setdefault(wid, threading.Event())
             ev.clear()
             self._persist_record(rec)
 
-        stdout_path = rec["stdout_path"]
-        stderr_path = rec["stderr_path"]
-        flags = os.O_CREAT | os.O_WRONLY | (os.O_APPEND if append_spool else os.O_TRUNC)
-        fd_out = os.open(stdout_path, flags, 0o600)
-        fd_err = os.open(stderr_path, flags, 0o600)
-
-        def _read_stdout() -> None:
-            assert proc.stdout is not None
-            try:
-                while True:
-                    raw_line = proc.stdout.readline()
-                    if not raw_line:
-                        break
-                    line_str = redact_secrets(raw_line.decode("utf-8", errors="replace"))
-                    encoded = line_str.encode("utf-8")
-                    with self._lock:
-                        r = self._workers.get(wid)
-                        if r is not None:
-                            r["last_activity_at"] = time.time()
-                            r["stalled"] = False
-                            if r["stdout_bytes"] < MAX_OUTPUT_BYTES:
-                                allow = MAX_OUTPUT_BYTES - r["stdout_bytes"]
-                                chunk = encoded[:allow]
-                                os.write(fd_out, chunk)
-                                r["stdout_bytes"] += len(chunk)
-                                if len(encoded) > allow:
-                                    r["truncated"] = True
-                            else:
-                                r["truncated"] = True
-                            self._ingest_stdout_line(r, line_str)
-            except OSError:
-                pass
-            finally:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-                try:
-                    os.close(fd_out)
-                except OSError:
-                    pass
-
-        def _read_stderr() -> None:
-            assert proc.stderr is not None
-            try:
-                while True:
-                    raw = proc.stderr.read(65536)
-                    if not raw:
-                        break
-                    text = redact_secrets(raw.decode("utf-8", errors="replace"))
-                    encoded = text.encode("utf-8")
-                    with self._lock:
-                        r = self._workers.get(wid)
-                        if r is not None:
-                            r["last_activity_at"] = time.time()
-                            r["stalled"] = False
-                            if r["stderr_bytes"] < MAX_OUTPUT_BYTES:
-                                allow = MAX_OUTPUT_BYTES - r["stderr_bytes"]
-                                chunk = encoded[:allow]
-                                os.write(fd_err, chunk)
-                                r["stderr_bytes"] += len(chunk)
-                                if len(encoded) > allow:
-                                    r["truncated"] = True
-                            else:
-                                r["truncated"] = True
-            except OSError:
-                pass
-            finally:
-                try:
-                    proc.stderr.close()
-                except OSError:
-                    pass
-                try:
-                    os.close(fd_err)
-                except OSError:
-                    pass
-
-        t_out = threading.Thread(target=_read_stdout, daemon=True)
-        t_err = threading.Thread(target=_read_stderr, daemon=True)
-        t_out.start()
-        t_err.start()
-
         def _wait_turn() -> None:
+            rc: int | None = None
+            aborted_by_shutdown = False
             try:
-                rc = proc.wait()
-                t_out.join(timeout=5.0)
-                t_err.join(timeout=5.0)
-            finally:
-                SessionFileLock.release(flock_handle)
+                try:
+                    while not self._stop_event.is_set():
+                        try:
+                            rc = proc.wait(timeout=0.05)
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                    else:
+                        aborted_by_shutdown = True
+                finally:
+                    SessionFileLock.release(flock_handle)
 
-            # Resolve worktree directory & branch if needed
-            need_wt = False
-            sid_for_wt: str | None = None
-            wt_name = ""
-            base_dir = ""
-            existing_wt_dir = ""
-            existing_wt_branch = ""
-            with self._lock:
-                r = self._workers.get(wid)
-                if r:
-                    need_wt = bool(r.get("worktree") and not r.get("worktree_directory"))
-                    sid_for_wt = r.get("session_id") if need_wt else None
-                    wt_name = str(r.get("worktree_name") or "")
-                    base_dir = str(r.get("directory") or "")
-                    existing_wt_dir = str(r.get("worktree_directory") or "")
-                    existing_wt_branch = str(r.get("worktree_branch") or "")
+                if aborted_by_shutdown or self._stop_event.is_set():
+                    return
 
-            resolved_wt_dir = existing_wt_dir
-            if need_wt:
-                loc_dir = ""
-                if sid_for_wt:
-                    info = self._fetch_session_info_api(sid_for_wt)
-                    cand_dir = ((info or {}).get("location") or {}).get("directory")
-                    if isinstance(cand_dir, str) and cand_dir and os.path.isdir(cand_dir):
-                        loc_dir = cand_dir
-                if not loc_dir and wt_name and base_dir:
-                    loc_dir = _resolve_worktree_via_git(base_dir, wt_name)
-                if loc_dir and os.path.isdir(loc_dir):
-                    resolved_wt_dir = loc_dir
+                parsed_snapshot = self._parse_worker_spool(wid)
+                sid_hint = (parsed_snapshot or {}).get("session_id")
+                self._resolve_worker_worktree(wid, sid_hint=sid_hint)
 
-            resolved_wt_branch = existing_wt_branch
-            if resolved_wt_dir and not resolved_wt_branch and os.path.isdir(resolved_wt_dir):
-                resolved_wt_branch = _git_current_branch(resolved_wt_dir)
-
-            if resolved_wt_dir or resolved_wt_branch:
+                fallback_ctx: dict[str, Any] | None = None
                 with self._lock:
                     r = self._workers.get(wid)
-                    if r is not None:
-                        if resolved_wt_dir and not r.get("worktree_directory"):
-                            r["worktree_directory"] = resolved_wt_dir
-                        if resolved_wt_branch and not r.get("worktree_branch"):
-                            r["worktree_branch"] = resolved_wt_branch
+                    if r is None:
+                        return
+                    if parsed_snapshot is not None:
+                        self._apply_parsed_snapshot(r, parsed_snapshot)
+                    term = r.get("termination_reason")
+                    would_fail = not term and (
+                        (r["errors"] and not r["text"]) or (rc is not None and rc != 0 and not r["text"])
+                    )
+                    hook = self._fallback_hooks.get(wid)
+                    if (
+                        would_fail
+                        and int(r.get("turn_count", 1)) == 1
+                        and r.get("is_background")
+                        and r.get("auto_fallback")
+                        and hook is not None
+                    ):
+                        fb_selector, max_retries = hook
+                        hist = list(r.get("fallback_history") or [])
+                        if len(hist) < max_retries:
+                            fallback_ctx = {
+                                "selector": fb_selector,
+                                "old_model": r["model"],
+                                "old_provider": r["provider_id"],
+                                "dur_ms": int((time.time() - r["started_at"]) * 1000),
+                                "stderr_path": r["stderr_path"],
+                                "work_dir": r["directory"],
+                                "parsed": {
+                                    "tokens": dict(r["tokens"]),
+                                    "text": r["text"],
+                                    "tools_used": list(r["tools_used"]),
+                                    "errors": list(r["errors"]),
+                                    "non_json": r["non_json"],
+                                },
+                                "tried_base": [
+                                    str(h.get("model") or "").split("#", 1)[0] for h in hist if h.get("model")
+                                ] + [str(r["model"]).split("#", 1)[0]],
+                            }
 
-            # Re-read full stdout & stderr spool cleanly to compute exact turn outcome
+                cooldown_already_recorded = False
+                if fallback_ctx is not None:
+                    err_text = self._read_stderr_tail(
+                        fallback_ctx["stderr_path"], max_chars=0, read_cap_bytes=MAX_OUTPUT_BYTES
+                    )
+                    cls = classify_failure(fallback_ctx["parsed"], err_text, rc, fallback_ctx["dur_ms"])
+                    if cls.get("retryable"):
+                        if self._cooldown_recorder is not None:
+                            self._cooldown_recorder(
+                                fallback_ctx["old_model"],
+                                fallback_ctx["old_provider"],
+                                {
+                                    "parsed": fallback_ctx["parsed"],
+                                    "stderr": err_text,
+                                    "returncode": rc,
+                                    "duration_ms": fallback_ctx["dur_ms"],
+                                },
+                            )
+                            cooldown_already_recorded = True
+                        next_plan: dict[str, Any] | None = None
+                        try:
+                            next_plan = fallback_ctx["selector"](
+                                fallback_ctx["old_model"],
+                                cls["error_class"],
+                                fallback_ctx["tried_base"],
+                            )
+                        except Exception as exc:
+                            self._log("WARN", f"Background fallback selector failed for {wid}: {exc}")
+                            next_plan = None
+
+                        if isinstance(next_plan, dict) and next_plan.get("cli_args"):
+                            aborted = False
+                            fb_work_dir = fallback_ctx["work_dir"]
+                            fb_cli_args = list(next_plan["cli_args"])
+                            with self._lock:
+                                r = self._workers.get(wid)
+                                if r is None:
+                                    return
+                                if r.get("termination_reason") or self._stop_event.is_set():
+                                    aborted = True
+                                else:
+                                    self._procs.pop(wid, None)
+                                    wt_existing = str(r.get("worktree_directory") or "")
+                                    if wt_existing and os.path.isdir(wt_existing):
+                                        fb_work_dir = wt_existing
+                                    elif r.get("worktree"):
+                                        fb_cli_args = _with_worktree_cli_args(
+                                            fb_cli_args, True, str(r.get("worktree_name") or "") or None
+                                        )
+                                    r.setdefault("fallback_history", []).append(
+                                        {
+                                            "attempt": len(r.get("fallback_history") or []) + 1,
+                                            "model": fallback_ctx["old_model"],
+                                            "provider_id": fallback_ctx["old_provider"],
+                                            "error_class": cls["error_class"],
+                                            "at": time.time(),
+                                        }
+                                    )
+                                    r["model"] = next_plan["model"]
+                                    r["provider_id"] = next_plan["provider_id"]
+                                    r["lineage"] = next_plan.get("lineage", "")
+                                    r["lightweight"] = bool(next_plan.get("lightweight", False))
+                                    r["session_id"] = None
+                                    r["errors"] = []
+                                    r["non_json"] = ""
+                                    r["text"] = ""
+                                    r["reasoning"] = ""
+                                    r["tools_used"] = []
+                                    r["finish_reasons"] = []
+                                    r["tokens"] = {
+                                        "input": 0,
+                                        "output": 0,
+                                        "reasoning": 0,
+                                        "cache_read": 0,
+                                        "cache_write": 0,
+                                    }
+                                    r["cost"] = 0.0
+                                    r["stdout_bytes"] = 0
+                                    r["stderr_bytes"] = 0
+                                    r["truncated"] = False
+                                    r["returncode"] = None
+                                    r["finished_at"] = None
+                                    now_retry = time.time()
+                                    r["last_activity_at"] = now_retry
+                                    r["wall_deadline_at"] = now_retry + int(r.get("wall_timeout_seconds") or 1800)
+                                    r["state"] = "RUNNING"
+                                    r["stalled"] = False
+                                    self._persist_record(r)
+                            if not aborted:
+                                try:
+                                    self._launch_turn(
+                                        wid=wid,
+                                        cli_args=fb_cli_args,
+                                        work_dir=fb_work_dir,
+                                        session_id_for_lock=None,
+                                        cancel_event=None,
+                                        append_spool=False,
+                                    )
+                                    return
+                                except Exception as exc:
+                                    with self._lock:
+                                        r = self._workers.get(wid)
+                                        if r is not None:
+                                            r["errors"].append(
+                                                {"type": "fallback_launch_error", "message": redact_secrets(str(exc))}
+                                            )
+
+                self._finalize_exited_worker(
+                    wid, rc=rc, record_cooldown=not cooldown_already_recorded
+                )
+            finally:
+                with self._lock:
+                    cur = self._wait_threads.get(wid)
+                    if cur is threading.current_thread():
+                        self._wait_threads.pop(wid, None)
+
+        wt_thread = threading.Thread(target=_wait_turn, name=f"opencode-wait-{wid}", daemon=True)
+        with self._lock:
+            self._wait_threads[wid] = wt_thread
+        wt_thread.start()
+
+    @staticmethod
+    def _stat_spools(stdout_path: str, stderr_path: str) -> tuple[int, int, float]:
+        out_size = 0
+        err_size = 0
+        max_mtime = 0.0
+        for path, is_out in ((stdout_path, True), (stderr_path, False)):
+            if not path:
+                continue
+            try:
+                st = os.stat(path)
+                sz = int(st.st_size)
+                if is_out:
+                    out_size = sz
+                else:
+                    err_size = sz
+                max_mtime = max(max_mtime, float(st.st_mtime))
+            except OSError:
+                pass
+        return out_size, err_size, max_mtime
+
+    @staticmethod
+    def _extract_session_id_from_spool(stdout_path: str) -> str | None:
+        if not stdout_path:
+            return None
+        try:
+            with open(stdout_path, "rb") as fh:
+                total = 0
+                while total < MAX_OUTPUT_BYTES:
+                    raw_line = fh.readline(MAX_OUTPUT_BYTES - total)
+                    if not raw_line:
+                        break
+                    total += len(raw_line)
+                    s = raw_line.decode("utf-8", errors="replace").strip()
+                    if not s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
+                    sid = obj.get("sessionID") or obj.get("session_id") or part.get("sessionID")
+                    if isinstance(sid, str) and sid:
+                        return sid
+        except OSError:
+            return None
+        return None
+
+    @staticmethod
+    def _read_stderr_tail(
+        stderr_path: str, max_chars: int = 2000, read_cap_bytes: int = 65536
+    ) -> str:
+        if not stderr_path:
+            return ""
+        try:
+            with open(stderr_path, "rb") as efh:
+                efh.seek(0, os.SEEK_END)
+                size = efh.tell()
+                if size <= 0:
+                    return ""
+                offset = max(0, size - read_cap_bytes)
+                efh.seek(offset, os.SEEK_SET)
+                raw = efh.read(read_cap_bytes)
+        except OSError:
+            return ""
+        text = redact_secrets(raw.decode("utf-8", errors="replace"))
+        if max_chars > 0 and len(text) > max_chars:
+            return text[-max_chars:]
+        return text
+
+    @staticmethod
+    def _update_activity_from_stats(
+        rec: dict[str, Any], out_size: int, err_size: int, max_mtime: float
+    ) -> bool:
+        prev_total = int(rec.get("stdout_bytes") or 0) + int(rec.get("stderr_bytes") or 0)
+        curr_total = out_size + err_size
+        prev_act = float(rec.get("last_activity_at") or 0.0)
+        changed = False
+        if curr_total > prev_total or max_mtime > prev_act:
+            rec["last_activity_at"] = max(max_mtime, time.time()) if curr_total > prev_total else max_mtime
+            rec["stdout_bytes"] = out_size
+            rec["stderr_bytes"] = err_size
+            rec["stalled"] = False
+            if out_size > MAX_OUTPUT_BYTES or err_size > MAX_OUTPUT_BYTES:
+                rec["truncated"] = True
+            changed = True
+        return changed
+
+    @staticmethod
+    def _sanitize_spool_file(path: str, *, keep_tail: bool) -> int | None:
+        if not path:
+            return None
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        size = int(st.st_size)
+        if size == 0:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            return 0
+
+        oversized = size > MAX_OUTPUT_BYTES
+        try:
+            with open(path, "rb") as fh:
+                if oversized and keep_tail:
+                    fh.seek(size - MAX_OUTPUT_BYTES, os.SEEK_SET)
+                raw = fh.read(MAX_OUTPUT_BYTES)
+        except OSError:
+            return None
+
+        if oversized and not keep_tail and not raw.endswith(b"\n"):
+            last_nl = raw.rfind(b"\n")
+            if last_nl >= 0:
+                raw = raw[: last_nl + 1]
+
+        decoded = raw.decode("utf-8", errors="replace")
+        redacted = redact_secrets(decoded)
+        if not oversized and redacted == decoded:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            return size
+
+        encoded = redacted.encode("utf-8")
+        if len(encoded) > MAX_OUTPUT_BYTES:
+            encoded = encoded[:MAX_OUTPUT_BYTES]
+        tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+        fd = -1
+        try:
+            fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            view = memoryview(encoded)
+            written = 0
+            while written < len(encoded):
+                written += os.write(fd, view[written:])
+            os.close(fd)
+            fd = -1
+            os.replace(tmp_path, path)
+        except OSError:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            return None
+        return len(encoded)
+
+    def _sanitize_exited_spools(
+        self, stdout_path: str, stderr_path: str
+    ) -> tuple[int | None, int | None]:
+        out_len = self._sanitize_spool_file(stdout_path, keep_tail=False)
+        err_len = self._sanitize_spool_file(stderr_path, keep_tail=True)
+        return out_len, err_len
+
+    def _resolve_worker_worktree(self, wid: str, sid_hint: str | None = None) -> tuple[str, str]:
+        with self._lock:
+            r = self._workers.get(wid)
+            if not r:
+                return "", ""
+            need_wt = bool(r.get("worktree") and not r.get("worktree_directory"))
+            sid_for_wt = sid_hint or r.get("session_id")
+            wt_name = str(r.get("worktree_name") or "")
+            base_dir = str(r.get("directory") or "")
+            resolved_wt_dir = str(r.get("worktree_directory") or "")
+            resolved_wt_branch = str(r.get("worktree_branch") or "")
+
+        if need_wt:
+            loc_dir = ""
+            if sid_for_wt:
+                info = self._fetch_session_info_api(sid_for_wt)
+                cand_dir = ((info or {}).get("location") or {}).get("directory")
+                if isinstance(cand_dir, str) and cand_dir and os.path.isdir(cand_dir):
+                    loc_dir = cand_dir
+            if not loc_dir and wt_name and base_dir:
+                loc_dir = _resolve_worktree_via_git(base_dir, wt_name)
+            if loc_dir and os.path.isdir(loc_dir):
+                resolved_wt_dir = loc_dir
+
+        if resolved_wt_dir and not resolved_wt_branch and os.path.isdir(resolved_wt_dir):
+            resolved_wt_branch = _git_current_branch(resolved_wt_dir)
+
+        if resolved_wt_dir or resolved_wt_branch:
+            with self._lock:
+                r = self._workers.get(wid)
+                if r is not None:
+                    if resolved_wt_dir and not r.get("worktree_directory"):
+                        r["worktree_directory"] = resolved_wt_dir
+                    if resolved_wt_branch and not r.get("worktree_branch"):
+                        r["worktree_branch"] = resolved_wt_branch
+        return resolved_wt_dir, resolved_wt_branch
+
+    @staticmethod
+    def _resolve_state_from_session_info(
+        rec: dict[str, Any], sinfo: dict[str, Any] | None
+    ) -> str:
+        if not isinstance(sinfo, dict):
+            return "LOST"
+        outcome = str(sinfo.get("outcome") or "").strip().lower()
+        api_text = redact_secrets(str(sinfo.get("text") or "").strip())
+        api_err = sinfo.get("error")
+        if outcome in ("interrupted", "cancelled", "killed"):
+            return "INTERRUPTED"
+        if outcome in ("timeout", "timed_out"):
+            return "TIMEOUT"
+        if api_err or outcome in ("error", "failed", "failure"):
+            if api_err and not rec.get("errors"):
+                rec["errors"] = [
+                    {"type": "session_error", "message": redact_secrets(str(api_err))}
+                ]
+            return "FAILED"
+        if api_text or outcome in ("done", "completed", "success", "ok", "finished"):
+            if api_text and not rec.get("text"):
+                rec["text"] = api_text
+            return "DONE"
+        return "LOST"
+
+    def _finalize_exited_worker(
+        self,
+        wid: str,
+        rc: int | None = None,
+        *,
+        record_cooldown: bool = True,
+    ) -> str | None:
+        """Finalize an exited worker consistently across _wait_turn, _reap_once, and reconcile."""
+        now = time.time()
+        with self._lock:
+            r = self._workers.get(wid)
+            if r is None or wid in self._finalizing:
+                return None
+            self._finalizing.add(wid)
+            existing_sid = r.get("session_id")
+            base_commit = str(r.get("base_commit") or "")
+            stdout_path = str(r.get("stdout_path") or "")
+            stderr_path = str(r.get("stderr_path") or "")
+            term = r.get("termination_reason")
+
+        try:
             parsed_snapshot = self._parse_worker_spool(wid)
-            fallback_ctx: dict[str, Any] | None = None
-            need_git_summary_dir = ""
-            need_git_base_commit = ""
-            cooldown_ctx: dict[str, Any] | None = None
+            sid = (parsed_snapshot or {}).get("session_id") or existing_sid
+            self._resolve_worker_worktree(wid, sid_hint=sid)
 
+            p_text = (parsed_snapshot or {}).get("text", "")
+            p_errors = (parsed_snapshot or {}).get("errors") or []
+            p_finish = (parsed_snapshot or {}).get("finish_reasons") or []
+
+            api_session_info: dict[str, Any] | None = None
+            if (
+                not term
+                and not p_errors
+                and not p_finish
+                and not p_text
+                and rc is None
+                and sid
+            ):
+                api_session_info = self._fetch_session_info_api(sid)
+
+            sanitized_out_bytes, sanitized_err_bytes = self._sanitize_exited_spools(
+                stdout_path, stderr_path
+            )
+
+            need_git_summary_dir = ""
+            cooldown_ctx: dict[str, Any] | None = None
             with self._lock:
                 r = self._workers.get(wid)
                 if r is None:
-                    return
+                    return None
                 self._procs.pop(wid, None)
-                r["returncode"] = rc
-                r["finished_at"] = time.time()
+                if rc is not None:
+                    r["returncode"] = rc
+                if r.get("finished_at") is None:
+                    r["finished_at"] = now
                 r["pid"] = None
                 r["proc_starttime"] = None
+                r["stalled"] = False
+
+                extra_errors = [
+                    err
+                    for err in (r.get("errors") or [])
+                    if isinstance(err, dict)
+                    and err.get("type") in ("fallback_launch_error", "queue_error")
+                ]
+                out_oversized = int((parsed_snapshot or {}).get("stdout_bytes") or 0) > MAX_OUTPUT_BYTES
+                err_oversized = int((parsed_snapshot or {}).get("stderr_bytes") or 0) > MAX_OUTPUT_BYTES
                 if parsed_snapshot is not None:
                     self._apply_parsed_snapshot(r, parsed_snapshot)
+                if extra_errors:
+                    r["errors"] = list(r.get("errors") or []) + extra_errors
+                if sanitized_out_bytes is not None and not out_oversized:
+                    r["stdout_bytes"] = sanitized_out_bytes
+                if sanitized_err_bytes is not None and not err_oversized:
+                    r["stderr_bytes"] = sanitized_err_bytes
 
-                term = r.get("termination_reason")
-                if term in ("cancelled", "timeout", "inactivity_timeout", "wall_timeout"):
-                    target_state = "TIMEOUT" if "timeout" in str(term) else "INTERRUPTED"
-                elif term == "killed":
+                term_final = r.get("termination_reason")
+                if term_final in ("cancelled", "interrupted", "killed"):
                     target_state = "INTERRUPTED"
-                elif (r["errors"] and not r["text"]) or (rc != 0 and not r["text"]):
+                elif term_final in ("timeout", "inactivity_timeout", "wall_timeout"):
+                    target_state = "TIMEOUT"
+                elif (r["errors"] and not r["text"]) or (rc is not None and rc != 0 and not r["text"]):
                     target_state = "FAILED"
-                else:
+                elif r["finish_reasons"] or r["text"] or (rc == 0):
                     target_state = "DONE"
-
-                hook = self._fallback_hooks.get(wid)
-                if (
-                    target_state == "FAILED"
-                    and not term
-                    and int(r.get("turn_count", 1)) == 1
-                    and r.get("is_background")
-                    and r.get("auto_fallback")
-                    and hook is not None
-                ):
-                    fb_selector, max_retries = hook
-                    hist = list(r.get("fallback_history") or [])
-                    if len(hist) < max_retries:
-                        fallback_ctx = {
-                            "selector": fb_selector,
-                            "old_model": r["model"],
-                            "old_provider": r["provider_id"],
-                            "dur_ms": int(((r["finished_at"] or time.time()) - r["started_at"]) * 1000),
-                            "stderr_path": r["stderr_path"],
-                            "work_dir": r["directory"],
-                            "parsed": {
-                                "tokens": dict(r["tokens"]),
-                                "text": r["text"],
-                                "tools_used": list(r["tools_used"]),
-                                "errors": list(r["errors"]),
-                                "non_json": r["non_json"],
-                            },
-                            "tried_base": [
-                                str(h.get("model") or "").split("#", 1)[0] for h in hist if h.get("model")
-                            ] + [str(r["model"]).split("#", 1)[0]],
-                        }
-
-                if fallback_ctx is None:
-                    if target_state == "DONE":
-                        wt_dir_now = str(r.get("worktree_directory") or "")
-                        if wt_dir_now and os.path.isdir(wt_dir_now):
-                            need_git_summary_dir = wt_dir_now
-                            need_git_base_commit = str(r.get("base_commit") or "")
-                    elif target_state == "FAILED" and self._cooldown_recorder is not None:
-                        cooldown_ctx = {
-                            "model": r["model"],
-                            "provider_id": r["provider_id"],
-                            "stderr_path": r["stderr_path"],
-                            "dur_ms": int(((r["finished_at"] or time.time()) - r["started_at"]) * 1000),
-                            "parsed": {
-                                "tokens": dict(r["tokens"]),
-                                "text": r["text"],
-                                "tools_used": list(r["tools_used"]),
-                                "errors": list(r["errors"]),
-                                "non_json": r["non_json"],
-                            },
-                        }
-
-            # Handle background 0-token auto-fallback strictly outside self._lock
-            if fallback_ctx is not None:
-                err_text = ""
-                try:
-                    with open(fallback_ctx["stderr_path"], "r", encoding="utf-8", errors="replace") as efh:
-                        err_text = efh.read()
-                except OSError:
-                    pass
-                cls = classify_failure(
-                    fallback_ctx["parsed"], err_text, rc, fallback_ctx["dur_ms"]
-                )
-                if cls.get("retryable"):
-                    if self._cooldown_recorder is not None:
-                        self._cooldown_recorder(
-                            fallback_ctx["old_model"],
-                            fallback_ctx["old_provider"],
-                            {
-                                "parsed": fallback_ctx["parsed"],
-                                "stderr": err_text,
-                                "returncode": rc,
-                                "duration_ms": fallback_ctx["dur_ms"],
-                            },
-                        )
-                    next_plan: dict[str, Any] | None = None
-                    try:
-                        next_plan = fallback_ctx["selector"](
-                            fallback_ctx["old_model"],
-                            cls["error_class"],
-                            fallback_ctx["tried_base"],
-                        )
-                    except Exception as exc:
-                        self._log("WARN", f"Background fallback selector failed for {wid}: {exc}")
-                        next_plan = None
-
-                    if isinstance(next_plan, dict) and next_plan.get("cli_args"):
-                        aborted = False
-                        fb_work_dir = fallback_ctx["work_dir"]
-                        fb_cli_args = list(next_plan["cli_args"])
-                        with self._lock:
-                            r = self._workers.get(wid)
-                            if r is None:
-                                return
-                            if r.get("termination_reason"):
-                                aborted = True
-                            else:
-                                wt_existing = str(r.get("worktree_directory") or "")
-                                if wt_existing and os.path.isdir(wt_existing):
-                                    fb_work_dir = wt_existing
-                                elif r.get("worktree"):
-                                    fb_cli_args = _with_worktree_cli_args(
-                                        fb_cli_args, True, str(r.get("worktree_name") or "") or None
-                                    )
-                                r.setdefault("fallback_history", []).append(
-                                    {
-                                        "attempt": len(r.get("fallback_history") or []) + 1,
-                                        "model": fallback_ctx["old_model"],
-                                        "provider_id": fallback_ctx["old_provider"],
-                                        "error_class": cls["error_class"],
-                                        "at": time.time(),
-                                    }
-                                )
-                                r["model"] = next_plan["model"]
-                                r["provider_id"] = next_plan["provider_id"]
-                                r["lineage"] = next_plan.get("lineage", "")
-                                r["lightweight"] = bool(next_plan.get("lightweight", False))
-                                r["session_id"] = None
-                                r["errors"] = []
-                                r["non_json"] = ""
-                                r["text"] = ""
-                                r["reasoning"] = ""
-                                r["tools_used"] = []
-                                r["finish_reasons"] = []
-                                r["tokens"] = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
-                                r["cost"] = 0.0
-                                r["stdout_bytes"] = 0
-                                r["stderr_bytes"] = 0
-                                r["truncated"] = False
-                                r["returncode"] = None
-                                r["finished_at"] = None
-                                now_retry = time.time()
-                                r["last_activity_at"] = now_retry
-                                r["wall_deadline_at"] = now_retry + int(r.get("wall_timeout_seconds") or 1800)
-                                r["state"] = "RUNNING"
-                                r["stalled"] = False
-                                self._persist_record(r)
-                        if not aborted:
-                            try:
-                                self._launch_turn(
-                                    wid=wid,
-                                    cli_args=fb_cli_args,
-                                    work_dir=fb_work_dir,
-                                    session_id_for_lock=None,
-                                    cancel_event=None,
-                                    append_spool=False,
-                                )
-                                return
-                            except Exception as exc:
-                                with self._lock:
-                                    r = self._workers.get(wid)
-                                    if r is not None:
-                                        r["errors"].append({"type": "fallback_launch_error", "message": str(exc)})
                 else:
-                    if self._cooldown_recorder is not None:
-                        cooldown_ctx = {
-                            "model": fallback_ctx["old_model"],
-                            "provider_id": fallback_ctx["old_provider"],
-                            "stderr_path": fallback_ctx["stderr_path"],
-                            "dur_ms": fallback_ctx["dur_ms"],
-                            "parsed": fallback_ctx["parsed"],
-                        }
+                    target_state = self._resolve_state_from_session_info(r, api_session_info)
+
+                r["state"] = target_state
+                if target_state == "DONE":
+                    wt_dir_now = str(r.get("worktree_directory") or "")
+                    if wt_dir_now and os.path.isdir(wt_dir_now):
+                        need_git_summary_dir = wt_dir_now
+                elif (
+                    target_state == "FAILED"
+                    and record_cooldown
+                    and self._cooldown_recorder is not None
+                ):
+                    cooldown_ctx = {
+                        "model": r["model"],
+                        "provider_id": r["provider_id"],
+                        "stderr_path": r["stderr_path"],
+                        "dur_ms": int(((r["finished_at"] or now) - r["started_at"]) * 1000),
+                        "parsed": {
+                            "tokens": dict(r["tokens"]),
+                            "text": r["text"],
+                            "tools_used": list(r["tools_used"]),
+                            "errors": list(r["errors"]),
+                            "non_json": r["non_json"],
+                        },
+                    }
 
             computed_git_summary: dict[str, Any] | None = None
             if need_git_summary_dir:
-                computed_git_summary = _compute_git_summary(need_git_summary_dir, need_git_base_commit)
+                computed_git_summary = _compute_git_summary(need_git_summary_dir, base_commit)
 
             if cooldown_ctx is not None and self._cooldown_recorder is not None:
-                err_text_final = ""
-                try:
-                    with open(cooldown_ctx["stderr_path"], "r", encoding="utf-8", errors="replace") as efh:
-                        err_text_final = efh.read()
-                except OSError:
-                    pass
+                err_text_final = self._read_stderr_tail(
+                    cooldown_ctx["stderr_path"], max_chars=0, read_cap_bytes=MAX_OUTPUT_BYTES
+                )
                 self._cooldown_recorder(
                     cooldown_ctx["model"],
                     cooldown_ctx["provider_id"],
                     {
                         "parsed": cooldown_ctx["parsed"],
                         "stderr": err_text_final,
-                        "returncode": rc,
+                        "returncode": rc if rc is not None else -1,
                         "duration_ms": cooldown_ctx["dur_ms"],
                     },
                 )
@@ -1281,51 +1565,24 @@ class WorkerRegistry:
             with self._lock:
                 r = self._workers.get(wid)
                 if r is None:
-                    return
-                term_final = r.get("termination_reason")
-                if term_final in ("cancelled", "timeout", "inactivity_timeout", "wall_timeout"):
-                    r["state"] = "TIMEOUT" if "timeout" in str(term_final) else "INTERRUPTED"
-                elif term_final == "killed":
-                    r["state"] = "INTERRUPTED"
-                elif (r["errors"] and not r["text"]) or (rc != 0 and not r["text"]):
-                    r["state"] = "FAILED"
-                else:
-                    r["state"] = "DONE"
-
+                    return None
                 if computed_git_summary is not None and r["state"] == "DONE":
                     r["git_summary"] = computed_git_summary
                     if computed_git_summary.get("branch") and not r.get("worktree_branch"):
                         r["worktree_branch"] = computed_git_summary["branch"]
-
-                if r["worktree"] and not r["worktree_directory"] and r["state"] == "DONE":
+                if r.get("worktree") and not r.get("worktree_directory") and r["state"] == "DONE":
                     r["worktree_unresolved"] = True
-
                 if r["state"] != "DONE" and r.get("queued_prompts"):
                     r["queue_state"] = "BLOCKED"
-
                 self._fallback_hooks.pop(wid, None)
                 self._persist_record(r)
                 ev_local = self._turn_events.get(wid)
                 if ev_local is not None:
                     ev_local.set()
-
-        threading.Thread(target=_wait_turn, name=f"opencode-wait-{wid}", daemon=True).start()
-
-    def _ingest_stdout_line(self, rec: dict[str, Any], line_str: str) -> None:
-        s = line_str.strip()
-        if not s:
-            return
-        try:
-            obj = json.loads(s)
-        except json.JSONDecodeError:
-            return
-        if not isinstance(obj, dict):
-            return
-        part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
-        sid = obj.get("sessionID") or obj.get("session_id") or part.get("sessionID")
-        if isinstance(sid, str) and sid and not rec.get("session_id"):
-            rec["session_id"] = sid
-            self._persist_record(rec)
+                return str(r["state"])
+        finally:
+            with self._lock:
+                self._finalizing.discard(wid)
 
     def _parse_worker_spool(self, wid: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1333,12 +1590,46 @@ class WorkerRegistry:
             if not rec:
                 return None
             stdout_path = rec["stdout_path"]
+            stderr_path = rec["stderr_path"]
+
+        stdout_bytes = 0
+        stderr_bytes = 0
+        stdout_truncated = False
+        stderr_truncated = False
         try:
-            with open(stdout_path, "r", encoding="utf-8", errors="replace") as fh:
-                content = fh.read()
-            return parse_run_events(content)
+            st_out = os.stat(stdout_path)
+            stdout_bytes = int(st_out.st_size)
+            stdout_truncated = stdout_bytes > MAX_OUTPUT_BYTES
         except OSError:
             return None
+
+        try:
+            st_err = os.stat(stderr_path)
+            stderr_bytes = int(st_err.st_size)
+            stderr_truncated = stderr_bytes > MAX_OUTPUT_BYTES
+        except OSError:
+            stderr_bytes = 0
+
+        try:
+            with open(stdout_path, "rb") as fh:
+                raw = fh.read(MAX_OUTPUT_BYTES)
+                if not stdout_truncated and len(raw) == MAX_OUTPUT_BYTES and fh.read(1):
+                    stdout_truncated = True
+                    stdout_bytes = max(stdout_bytes, len(raw) + 1)
+        except OSError:
+            return None
+
+        if stdout_truncated and not raw.endswith(b"\n"):
+            last_nl = raw.rfind(b"\n")
+            if last_nl >= 0:
+                raw = raw[: last_nl + 1]
+
+        content = raw.decode("utf-8", errors="replace")
+        parsed = parse_run_events(content)
+        parsed["stdout_bytes"] = stdout_bytes
+        parsed["stderr_bytes"] = stderr_bytes
+        parsed["truncated"] = stdout_truncated or stderr_truncated
+        return parsed
 
     @staticmethod
     def _apply_parsed_snapshot(rec: dict[str, Any], parsed: dict[str, Any]) -> None:
@@ -1352,6 +1643,12 @@ class WorkerRegistry:
         rec["cost"] = parsed.get("cost", rec["cost"])
         rec["finish_reasons"] = parsed.get("finish_reasons", [])
         rec["non_json"] = parsed.get("non_json", "")
+        if "stdout_bytes" in parsed:
+            rec["stdout_bytes"] = int(parsed["stdout_bytes"])
+        if "stderr_bytes" in parsed:
+            rec["stderr_bytes"] = int(parsed["stderr_bytes"])
+        if parsed.get("truncated"):
+            rec["truncated"] = True
 
     def get_worker_snapshot(self, worker_id: str, blind: bool = False) -> dict[str, Any]:
         wid = validate_worker_id(worker_id)
@@ -1362,21 +1659,40 @@ class WorkerRegistry:
                     f"Worker '{wid}' not found.",
                     {"code": "not_found", "worker_id": wid},
                 )
-            if rec["state"] == "RUNNING":
-                parsed = self._parse_worker_spool(wid)
+            is_running = rec["state"] == "RUNNING"
+            stdout_path = rec["stdout_path"]
+            stderr_path = rec["stderr_path"]
+
+        parsed: dict[str, Any] | None = None
+        out_size = 0
+        err_size = 0
+        max_mtime = 0.0
+        if is_running:
+            out_size, err_size, max_mtime = self._stat_spools(stdout_path, stderr_path)
+            parsed = self._parse_worker_spool(wid)
+
+        with self._lock:
+            rec = self._workers.get(wid)
+            if rec is None:
+                raise WorkerExecutionError(
+                    f"Worker '{wid}' not found.",
+                    {"code": "not_found", "worker_id": wid},
+                )
+            if rec["state"] == "RUNNING" and is_running:
+                prev_sid = rec.get("session_id")
+                act_changed = self._update_activity_from_stats(rec, out_size, err_size, max_mtime)
                 if parsed is not None:
                     self._apply_parsed_snapshot(rec, parsed)
-                rec["silent_seconds"] = max(0, int(time.time() - rec["last_activity_at"]))
+                sid_changed = rec.get("session_id") != prev_sid
+                if act_changed or sid_changed:
+                    self._persist_record(rec)
+                rec["silent_seconds"] = max(
+                    0, int(time.time() - float(rec.get("last_activity_at") or time.time()))
+                )
             snap = json.loads(json.dumps(rec))
 
         # Load stderr tail cleanly without loading huge logs
-        stderr_tail = ""
-        try:
-            with open(snap["stderr_path"], "r", encoding="utf-8", errors="replace") as efh:
-                stderr_tail = redact_secrets(efh.read()[-2000:])
-        except OSError:
-            pass
-        snap["stderr_tail"] = stderr_tail
+        snap["stderr_tail"] = self._read_stderr_tail(snap["stderr_path"], max_chars=2000)
         snap["duration_ms"] = int(
             ((snap["finished_at"] or time.time()) - snap["started_at"]) * 1000
         )
@@ -1556,10 +1872,12 @@ class WorkerRegistry:
             pid = rec.get("pid")
             starttime = rec.get("proc_starttime")
             proc = self._procs.get(wid)
-            rec["termination_reason"] = reason
-            if rec.get("queued_prompts"):
-                rec["queue_state"] = "BLOCKED"
-            self._persist_record(rec)
+            was_running = rec["state"] == "RUNNING"
+            if was_running:
+                rec["termination_reason"] = reason
+                if rec.get("queued_prompts"):
+                    rec["queue_state"] = "BLOCKED"
+                self._persist_record(rec)
 
         api_confirmed = True
         if sid and self._real_opencode_available():
@@ -1582,19 +1900,30 @@ class WorkerRegistry:
         proc_dead = kill_process_group_verified(pid, starttime, proc=proc)
         cancel_confirmed = bool(api_confirmed and proc_dead)
 
-        with self._lock:
-            rec = self._workers[wid]
-            if rec["state"] == "RUNNING":
-                rec["state"] = "TIMEOUT" if "timeout" in reason else "INTERRUPTED"
-                rec["finished_at"] = time.time()
-                rec["pid"] = None
-                rec["proc_starttime"] = None
-            rec["cancel_confirmed"] = cancel_confirmed
-            self._fallback_hooks.pop(wid, None)
-            self._persist_record(rec)
-            ev = self._turn_events.get(wid)
-            if ev is not None:
-                ev.set()
+        if proc is None and proc_dead and was_running:
+            self._finalize_exited_worker(wid, rc=None)
+            with self._lock:
+                rec = self._workers.get(wid)
+                if rec is not None:
+                    rec["cancel_confirmed"] = cancel_confirmed
+                    self._persist_record(rec)
+        else:
+            with self._lock:
+                rec = self._workers[wid]
+                if rec["state"] == "RUNNING":
+                    if reason in ("timeout", "inactivity_timeout", "wall_timeout") or "timeout" in reason:
+                        rec["state"] = "TIMEOUT"
+                    else:
+                        rec["state"] = "INTERRUPTED"
+                    rec["finished_at"] = time.time()
+                    rec["pid"] = None
+                    rec["proc_starttime"] = None
+                rec["cancel_confirmed"] = cancel_confirmed
+                self._fallback_hooks.pop(wid, None)
+                self._persist_record(rec)
+                ev = self._turn_events.get(wid)
+                if ev is not None:
+                    ev.set()
 
         return self.get_worker_snapshot(wid)
 
@@ -1754,6 +2083,8 @@ class WorkerRegistry:
     def _reap_once(self) -> None:
         now = time.time()
         lc = self._lifecycle_cfg()
+        to_finalize: list[str] = []
+        running_to_check: list[tuple[str, str, str, bool]] = []
         to_terminate: list[tuple[str, str]] = []
         to_start_next: list[tuple[str, str]] = []
         api_activity_check: list[tuple[str, str]] = []
@@ -1765,43 +2096,57 @@ class WorkerRegistry:
                     pid = rec.get("pid")
                     proc = self._procs.get(wid)
                     if proc is None and pid and not is_process_alive(pid, rec.get("proc_starttime")):
-                        parsed = self._parse_worker_spool(wid)
-                        if parsed:
-                            self._apply_parsed_snapshot(rec, parsed)
-                        rec["pid"] = None
-                        rec["proc_starttime"] = None
-                        rec["finished_at"] = now
-                        if rec["finish_reasons"] or (rec["text"] and not rec["errors"]):
-                            rec["state"] = "DONE"
-                        elif rec["errors"]:
-                            rec["state"] = "FAILED"
-                        else:
-                            rec["state"] = "LOST"
-                        if rec["state"] != "DONE" and rec.get("queued_prompts"):
-                            rec["queue_state"] = "BLOCKED"
-                        self._persist_record(rec)
-                        ev = self._turn_events.get(wid)
-                        if ev is not None:
-                            ev.set()
+                        if wid not in self._finalizing:
+                            to_finalize.append(wid)
                         continue
-
-                    silent = now - float(rec.get("last_activity_at") or now)
-                    rec["silent_seconds"] = int(max(0, silent))
-                    if silent >= lc["stall_warn_seconds"]:
-                        rec["stalled"] = True
-                        if rec.get("session_id") and (now - self._last_api_check_at.get(wid, 0.0)) >= 30.0:
-                            api_activity_check.append((wid, rec["session_id"]))
-                            self._last_api_check_at[wid] = now
-
-                    if now >= float(rec.get("wall_deadline_at") or (now + 1800)):
-                        to_terminate.append((wid, "wall_timeout"))
-                    elif silent >= float(rec.get("inactivity_timeout_seconds") or lc["inactivity_timeout_seconds"]):
-                        to_terminate.append((wid, "inactivity_timeout"))
-
+                    running_to_check.append(
+                        (
+                            wid,
+                            str(rec.get("stdout_path") or ""),
+                            str(rec.get("stderr_path") or ""),
+                            bool(rec.get("session_id")),
+                        )
+                    )
                 elif rec["state"] == "DONE" and rec.get("queued_prompts") and rec.get("queue_state") != "BLOCKED":
                     sid = rec.get("session_id")
                     if sid:
                         to_start_next.append((wid, sid))
+
+        for wid in to_finalize:
+            self._finalize_exited_worker(wid, rc=None)
+
+        # File-based activity tracking and stall/timeout checks for running workers
+        for wid, stdout_path, stderr_path, has_sid in running_to_check:
+            out_size, err_size, max_mtime = self._stat_spools(stdout_path, stderr_path)
+            extracted_sid = (
+                self._extract_session_id_from_spool(stdout_path)
+                if (not has_sid and out_size > 0)
+                else None
+            )
+            with self._lock:
+                rec = self._workers.get(wid)
+                if not rec or rec["state"] != "RUNNING":
+                    continue
+                changed = self._update_activity_from_stats(rec, out_size, err_size, max_mtime)
+                if extracted_sid and not rec.get("session_id"):
+                    rec["session_id"] = extracted_sid
+                    changed = True
+                if changed:
+                    self._persist_record(rec)
+
+                now_chk = time.time()
+                silent = now_chk - float(rec.get("last_activity_at") or now_chk)
+                rec["silent_seconds"] = int(max(0, silent))
+                if silent >= lc["stall_warn_seconds"]:
+                    rec["stalled"] = True
+                    if rec.get("session_id") and (now_chk - self._last_api_check_at.get(wid, 0.0)) >= 30.0:
+                        api_activity_check.append((wid, rec["session_id"]))
+                        self._last_api_check_at[wid] = now_chk
+
+                if now_chk >= float(rec.get("wall_deadline_at") or (now_chk + 1800)):
+                    to_terminate.append((wid, "wall_timeout"))
+                elif silent >= float(rec.get("inactivity_timeout_seconds") or lc["inactivity_timeout_seconds"]):
+                    to_terminate.append((wid, "inactivity_timeout"))
 
         # Check server session time.updated for stalled workers before declaring inactivity_timeout
         for wid, sid in api_activity_check:
@@ -1861,6 +2206,7 @@ class WorkerRegistry:
         if (now - self._last_gc_at) >= 60.0:
             self._last_gc_at = now
             self._gc_expired_files(now, lc["done_retention_seconds"], lc["failed_retention_seconds"])
+        _prune_detached_procs()
 
     def _gc_expired_files(self, now: float, done_ttl: int, failed_ttl: int) -> None:
         to_remove: list[str] = []
@@ -1885,14 +2231,16 @@ class WorkerRegistry:
 
     def reconcile(self) -> dict[str, int]:
         """Recover/reconcile persisted worker records after restart."""
+        _prune_detached_procs()
         reattached = 0
         finalized = 0
-        now = time.time()
         try:
             names = os.listdir(self.state_dir)
         except OSError:
             return {"reattached": 0, "finalized": 0}
 
+        to_finalize: list[str] = []
+        to_refresh: list[tuple[str, str, str, bool]] = []
         for name in names:
             if not name.endswith(".json") or ".tmp" in name:
                 continue
@@ -1909,6 +2257,8 @@ class WorkerRegistry:
                 continue
 
             with self._lock:
+                if wid in self._procs or wid in self._finalizing:
+                    continue
                 self._workers[wid] = rec
                 ev = self._turn_events.setdefault(wid, threading.Event())
                 if rec.get("state") == "RUNNING":
@@ -1916,26 +2266,40 @@ class WorkerRegistry:
                     st = rec.get("proc_starttime")
                     if is_process_alive(pid, st):
                         reattached += 1
+                        to_refresh.append(
+                            (
+                                wid,
+                                str(rec.get("stdout_path") or ""),
+                                str(rec.get("stderr_path") or ""),
+                                bool(rec.get("session_id")),
+                            )
+                        )
                     else:
-                        parsed = self._parse_worker_spool(wid)
-                        if parsed:
-                            self._apply_parsed_snapshot(rec, parsed)
-                        rec["pid"] = None
-                        rec["proc_starttime"] = None
-                        rec["finished_at"] = now
-                        if rec.get("finish_reasons") or (rec.get("text") and not rec.get("errors")):
-                            rec["state"] = "DONE"
-                        elif rec.get("errors"):
-                            rec["state"] = "FAILED"
-                        else:
-                            rec["state"] = "LOST"
-                        if rec["state"] != "DONE" and rec.get("queued_prompts"):
-                            rec["queue_state"] = "BLOCKED"
-                        self._persist_record(rec)
-                        ev.set()
-                        finalized += 1
+                        to_finalize.append(wid)
                 else:
                     ev.set()
+
+        for wid, stdout_path, stderr_path, has_sid in to_refresh:
+            out_size, err_size, max_mtime = self._stat_spools(stdout_path, stderr_path)
+            extracted_sid = (
+                self._extract_session_id_from_spool(stdout_path)
+                if (not has_sid and out_size > 0)
+                else None
+            )
+            with self._lock:
+                r = self._workers.get(wid)
+                if r and r.get("state") == "RUNNING":
+                    changed = self._update_activity_from_stats(r, out_size, err_size, max_mtime)
+                    if extracted_sid and not r.get("session_id"):
+                        r["session_id"] = extracted_sid
+                        changed = True
+                    if changed:
+                        self._persist_record(r)
+
+        for wid in to_finalize:
+            if self._finalize_exited_worker(wid, rc=None) is not None:
+                finalized += 1
+
         return {"reattached": reattached, "finalized": finalized}
 
     def shutdown(self) -> None:
@@ -1943,6 +2307,11 @@ class WorkerRegistry:
         self._stop_event.set()
         if self._reaper_thread.is_alive() and threading.current_thread() is not self._reaper_thread:
             self._reaper_thread.join(timeout=2.0)
+        with self._lock:
+            wait_threads = list(self._wait_threads.values())
+        for t in wait_threads:
+            if t.is_alive() and threading.current_thread() is not t:
+                t.join(timeout=1.0)
         survivors: list[tuple[int, int, float]] = []
         with self._lock:
             for wid, rec in self._workers.items():
@@ -1954,6 +2323,9 @@ class WorkerRegistry:
                     dl = float(rec.get("wall_deadline_at") or (time.time() + 1800))
                     if pid and st and is_process_alive(pid, st):
                         survivors.append((int(pid), int(st), dl))
+            for proc in list(self._procs.values()):
+                _track_detached_proc(proc)
+            self._procs.clear()
 
         if survivors:
             # Lightweight detached guardian ensuring abandoned background workers still obey wall_deadline_at
@@ -1976,15 +2348,17 @@ class WorkerRegistry:
                 "   continue\n"
                 "  nxt.append((pid,st,dl))\n"
                 " items=nxt\n"
-                " if items: time.sleep(2)\n"
+                " if items: time.sleep(0.5)\n"
             )
             try:
-                subprocess.Popen(
+                guardian = subprocess.Popen(
                     [sys.executable, "-c", code, json.dumps(survivors)],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
                 )
+                _track_detached_proc(guardian)
             except OSError:
                 pass
+        _prune_detached_procs()

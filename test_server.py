@@ -16,9 +16,10 @@ import time
 import unittest
 
 import server
+from test_helpers import IsolatedEnvMixin, isolated_env
 
 
-class FramingAndProtocolTests(unittest.TestCase):
+class FramingAndProtocolTests(IsolatedEnvMixin, unittest.TestCase):
     """Test JSONL & LSP Content-Length framing, UTF-8 Korean text, and JSON-RPC protocol."""
 
     def test_dual_framing_jsonl_and_lsp_with_korean_and_newlines(self) -> None:
@@ -70,6 +71,7 @@ class FramingAndProtocolTests(unittest.TestCase):
         out_buf = io.BytesIO()
         transport = server.JsonRpcTransport(stdin_buf=io.BytesIO(), stdout_buf=out_buf)
         srv = server.MCPServer(transport=transport)
+        self.track_workers(srv)
 
         try:
             # Supported version echoed
@@ -100,6 +102,8 @@ class FramingAndProtocolTests(unittest.TestCase):
         finally:
             srv.cancel_all()
             srv._executor.shutdown(wait=True)
+            srv._control_executor.shutdown(wait=True)
+            srv.handlers.workers.shutdown()
 
         responses = {json.loads(line)["id"]: json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()}
         self.assertEqual(responses[1]["result"]["protocolVersion"], "2025-06-18")
@@ -111,10 +115,11 @@ class FramingAndProtocolTests(unittest.TestCase):
         self.assertTrue(responses[6]["result"]["isError"])
 
 
-class ModelResolverTests(unittest.TestCase):
+class ModelResolverTests(IsolatedEnvMixin, unittest.TestCase):
     """Test model caching, bare-name resolution, #variant handling, and typo suggestions."""
 
     def setUp(self) -> None:
+        super().setUp()
         self.runner = server.OpenCodeRunner()
         self.sample_models = [
             "alibaba-token-plan/qwen4-max",
@@ -151,11 +156,11 @@ class ModelResolverTests(unittest.TestCase):
         self.assertIn("alibaba-token-plan/qwen4-max", str(ctx.exception))
 
 
-class SubprocessMockTests(unittest.TestCase):
+class SubprocessMockTests(IsolatedEnvMixin, unittest.TestCase):
     """Test timeout process-group kill, cancellation, reserved session guard, and concurrency."""
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.TemporaryDirectory()
+        super().setUp()
         self.mock_bin = os.path.join(self.tmpdir.name, "mock_opencode.py")
         self.pid_file = os.path.join(self.tmpdir.name, "grandchild.pid")
         self.trace_file = os.path.join(self.tmpdir.name, "trace.log")
@@ -206,22 +211,19 @@ class SubprocessMockTests(unittest.TestCase):
         with open(self.mock_bin, "w", encoding="utf-8") as fh:
             fh.write(script)
         os.chmod(self.mock_bin, os.stat(self.mock_bin).st_mode | stat.S_IEXEC)
-        self.orig_opencode_bin = os.environ.get("OPENCODE_BIN")
-        os.environ["OPENCODE_BIN"] = self.mock_bin
+        self.set_env("OPENCODE_BIN", self.mock_bin)
 
     def tearDown(self) -> None:
-        if os.path.exists(self.pid_file):
-            try:
-                with open(self.pid_file, encoding="utf-8") as fh:
-                    pid = int(fh.read().strip())
-                os.kill(pid, signal.SIGKILL)
-            except Exception:
-                pass
-        if self.orig_opencode_bin is None:
-            os.environ.pop("OPENCODE_BIN", None)
-        else:
-            os.environ["OPENCODE_BIN"] = self.orig_opencode_bin
-        self.tmpdir.cleanup()
+        try:
+            if os.path.exists(self.pid_file):
+                try:
+                    with open(self.pid_file, encoding="utf-8") as fh:
+                        pid = int(fh.read().strip())
+                    os.kill(pid, signal.SIGKILL)
+                except Exception:
+                    pass
+        finally:
+            super().tearDown()
 
     @staticmethod
     def _is_alive(pid: int) -> bool:
@@ -252,7 +254,7 @@ class SubprocessMockTests(unittest.TestCase):
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env={**os.environ, "OPENCODE_BIN": self.mock_bin, "OPENCODE_MCP_LOG_FILE": ""},
+            env=os.environ.copy(),
         )
         assert proc.stdin is not None and proc.stdout is not None
         try:
@@ -297,20 +299,25 @@ class SubprocessMockTests(unittest.TestCase):
         runner = server.OpenCodeRunner()
         locks = server.SessionLockRegistry()
         handlers = server.ToolHandlers(runner, locks)
+        self.track_workers(handlers)
         req = server.InFlightRequest(1)
 
-        with self.assertRaises(server.OpenCodeExecutionError) as ctx_run:
-            handlers.handle_run({"prompt": "hi", "session_id": "sestelegram-bridge"}, req)
-        self.assertIn("reserved", str(ctx_run.exception).lower())
+        try:
+            with self.assertRaises(server.OpenCodeExecutionError) as ctx_run:
+                handlers.handle_run({"prompt": "hi", "session_id": "sestelegram-bridge"}, req)
+            self.assertIn("reserved", str(ctx_run.exception).lower())
 
-        with self.assertRaises(server.OpenCodeExecutionError) as ctx_del:
-            handlers.handle_opencode_sessions({"action": "delete", "session_id": "sestelegram-bridge"}, req)
-        self.assertIn("reserved", str(ctx_del.exception).lower())
+            with self.assertRaises(server.OpenCodeExecutionError) as ctx_del:
+                handlers.handle_opencode_sessions({"action": "delete", "session_id": "sestelegram-bridge"}, req)
+            self.assertIn("reserved", str(ctx_del.exception).lower())
+        finally:
+            handlers.workers.shutdown()
 
     def test_parallel_vs_same_session_serialization(self) -> None:
         out_buf = io.BytesIO()
         transport = server.JsonRpcTransport(stdin_buf=io.BytesIO(), stdout_buf=out_buf)
         srv = server.MCPServer(transport=transport)
+        self.track_workers(srv)
 
         try:
             # 1) Two new sessions run concurrently (~0.35s total, not 0.70s)
@@ -361,8 +368,110 @@ class SubprocessMockTests(unittest.TestCase):
         finally:
             srv.cancel_all()
             srv._executor.shutdown(wait=True)
+            srv._control_executor.shutdown(wait=True)
+            srv.handlers.workers.shutdown()
 
 
+class EmptyHomeIsolationTests(unittest.TestCase):
+    """Verify isolated execution under an empty HOME creates nothing in ~/.local/state/opencode-mcp."""
+
+    def test_empty_home_does_not_create_local_state(self) -> None:
+        empty_home = tempfile.TemporaryDirectory(prefix="opencode-mcp-empty-home-")
+        work_dir = tempfile.TemporaryDirectory(prefix="opencode-mcp-empty-work-")
+        self.addCleanup(empty_home.cleanup)
+        self.addCleanup(work_dir.cleanup)
+
+        mock_bin = os.path.join(work_dir.name, "mock_opencode.py")
+        with open(mock_bin, "w", encoding="utf-8") as fh:
+            fh.write(
+                textwrap.dedent(
+                    """\
+                    #!/usr/bin/env python3
+                    import json, sys
+                    args = sys.argv[1:]
+                    if args == ["--version"]:
+                        print("opencode 0.0.0-mock")
+                    elif args[:2] == ["service", "status"]:
+                        print("stopped")
+                    elif args[:2] == ["auth", "list"]:
+                        print("Alibaba Token Plan  stored")
+                    elif args == ["models"]:
+                        print("alibaba-token-plan/qwen4-max")
+                    elif args and args[0] == "run":
+                        print(json.dumps({"type": "text", "sessionID": "ses_iso", "part": {"type": "text", "text": "ok"}}))
+                    sys.exit(0)
+                    """
+                )
+            )
+        os.chmod(mock_bin, os.stat(mock_bin).st_mode | stat.S_IEXEC)
+
+        with isolated_env(extra_env={"HOME": empty_home.name, "OPENCODE_BIN": mock_bin}) as env:
+            server.LOGGER.log("INFO", "empty-home isolation probe")
+            out_buf = io.BytesIO()
+            transport = server.JsonRpcTransport(stdin_buf=io.BytesIO(), stdout_buf=out_buf)
+            srv = server.MCPServer(transport=transport)
+            env.track_workers(srv)
+            try:
+                srv.handle_message(
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "opencode_health", "arguments": {}}},
+                    "jsonl",
+                )
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if [line for line in out_buf.getvalue().splitlines() if line.strip()]:
+                        break
+                    time.sleep(0.02)
+            finally:
+                srv.cancel_all()
+                srv._executor.shutdown(wait=True)
+                srv._control_executor.shutdown(wait=True)
+                srv.handlers.workers.shutdown()
+
+            lines = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+            self.assertEqual(len(lines), 1)
+            self.assertFalse(lines[0]["result"].get("isError", False), lines[0])
+
+            # Also verify a fresh server.py subprocess under empty HOME leaves HOME untouched.
+            proc = subprocess.Popen(
+                [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=os.environ.copy(),
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                proc.stdin.write(
+                    (
+                        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
+                        + "\n"
+                        + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "opencode_health", "arguments": {}}})
+                        + "\n"
+                    ).encode("utf-8")
+                )
+                proc.stdin.flush()
+                init_resp = json.loads(proc.stdout.readline().decode("utf-8"))
+                health_resp = json.loads(proc.stdout.readline().decode("utf-8"))
+                self.assertEqual(init_resp["id"], 1)
+                self.assertEqual(health_resp["id"], 2)
+                self.assertFalse(health_resp["result"].get("isError", False), health_resp)
+            finally:
+                proc.stdin.close()
+                rc = proc.wait(timeout=5)
+                proc.stdout.close()
+                proc.stderr.close()
+                self.assertEqual(rc, 0)
+
+        self.assertFalse(os.path.exists(os.path.join(empty_home.name, ".local", "state", "opencode-mcp")))
+        self.assertFalse(os.path.exists(os.path.join(empty_home.name, ".local")))
+        self.assertFalse(os.path.exists(os.path.join(empty_home.name, ".config")))
+        self.assertEqual(os.listdir(empty_home.name), [])
+
+
+@unittest.skipUnless(
+    os.environ.get("OPENCODE_MCP_RUN_LIVE_TESTS") == "1",
+    "Set OPENCODE_MCP_RUN_LIVE_TESTS=1 to run live integration tests",
+)
 class LiveIntegrationTests(unittest.TestCase):
     """End-to-end stdio integration test against the real local OpenCode CLI."""
 
