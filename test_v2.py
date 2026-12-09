@@ -12,6 +12,7 @@ import re
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
@@ -718,7 +719,7 @@ class LiveV2IntegrationTests(unittest.TestCase):
         env.pop("OPENCODE_BIN", None)
         env["OPENCODE_MCP_STATE_DIR"] = tmpdir.name
         proc = subprocess.Popen(
-            ["/home/user/.local/bin/opencode-mcp-server"],
+            [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -786,7 +787,7 @@ class LiveV2IntegrationTests(unittest.TestCase):
                         "model": "alibaba-token-plan/qwen3.8-flash",
                         "run_in_background": True,
                         "group": "e2e-cmp",
-                        "directory": "/home/user/workspace/opencode-mcp",
+                        "directory": os.path.dirname(os.path.abspath(__file__)),
                     },
                 },
             )["result"]
@@ -801,7 +802,7 @@ class LiveV2IntegrationTests(unittest.TestCase):
                         "model": w2_model,
                         "run_in_background": True,
                         "group": "e2e-cmp",
-                        "directory": "/home/user/workspace/opencode-mcp",
+                        "directory": os.path.dirname(os.path.abspath(__file__)),
                     },
                 },
             )["result"]

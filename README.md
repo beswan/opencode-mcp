@@ -1,6 +1,6 @@
 # opencode-mcp v0.6.0
 
-로컬 `opencode` CLI(`/home/user/.opencode/bin/opencode`)와 구독 모델(`zai-coding-plan/*`, `alibaba-token-plan/*`, `opencode-go/*`, `deepseek/*`)을 Antigravity의 네이티브 서브에이전트·Swarm 코디네이터 허브처럼 연동하는 무의존성(Stdlib-only) Python MCP 서버입니다.
+로컬 `opencode` CLI(`~/.opencode/bin/opencode`)와 구독 모델(`zai-coding-plan/*`, `alibaba-token-plan/*`, `opencode-go/*`, `deepseek/*`)을 Antigravity의 네이티브 서브에이전트·Swarm 코디네이터 허브처럼 연동하는 무의존성(Stdlib-only) Python MCP 서버입니다.
 
 ## 주요 특징 (v0.6.0)
 
@@ -22,7 +22,7 @@
      3. 비판/창작 스타일(`style = "critical"` 또는 `"creative"`)
      4. 프롬프트(펜스 코드블록 제외) 또는 `group` 라벨의 다각도·브레인스토밍·토론·장단점/대안 비교·교차 검증 의도 감지 (`diversify=false`로 언제든 끌 수 있음)
    - **다중 에이전트 경량 모델 최소 50% 강제 (`min_multi_agent_lightweight_ratio = 0.50`)**: 동일 작업(`group` 또는 같은 작업 디렉터리 내 병렬 실행)에 2개 이상 에이전트를 투입할 때는 결정적·확률적 모드 구분 없이 최소 50%를 경량 모델(`lightweight = true`)에서 선택하도록 원자적 코호트 추적(`_cohort_lock` + `WorkerRegistry`)으로 보장합니다.
-   - 동기화 캐시: `~/.local/state/opencode-mcp/aa_benchmarks.json` (`0600`). 수동 갱신은 `python3 /home/user/workspace/opencode-mcp/aa_sync.py --sync` 또는 `opencode_models(refresh_benchmarks=true)`로 실행합니다.
+   - 동기화 캐시: `~/.local/state/opencode-mcp/aa_benchmarks.json` (`0600`). 수동 갱신은 `python3 ~/workspace/opencode-mcp/aa_sync.py --sync` 또는 `opencode_models(refresh_benchmarks=true)`로 실행합니다.
 
 2. **선언형 모델·구독 라우팅 (`~/.config/opencode-mcp/routing_policy.toml`)**
    - `version = 2` (기존 `version = 1` 단일 `score` TOML과 100% 하위 호환: v1은 기존처럼 `deterministic` 동작)를 지원하며 구독 추가/해지·과금 방식(`flat` / `shared_quota` / `payg`)·허용/차단 목록·심야 할인 시간대·ZDR 여부·타임아웃 임계값을 TOML에서 직접 수정합니다.
@@ -52,8 +52,8 @@
 ## 테스트 및 등록
 
 ```bash
-python3 /home/user/workspace/opencode-mcp/aa_sync.py --sync
-python3 -m unittest discover -s /home/user/workspace/opencode-mcp -v
-agy mcp add opencode /home/user/.local/bin/opencode-mcp-server
+python3 ~/workspace/opencode-mcp/aa_sync.py --sync
+python3 -m unittest discover -s ~/workspace/opencode-mcp -v
+agy mcp add opencode ~/.local/bin/opencode-mcp-server
 agy mcp list
 ```

@@ -9,6 +9,7 @@ import os
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
@@ -247,7 +248,7 @@ class SubprocessMockTests(unittest.TestCase):
 
     def test_cancelled_notification_kills_process_group_and_suppresses_reply(self) -> None:
         proc = subprocess.Popen(
-            ["/home/user/.local/bin/opencode-mcp-server"],
+            [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -369,7 +370,7 @@ class LiveIntegrationTests(unittest.TestCase):
         env = os.environ.copy()
         env.pop("OPENCODE_BIN", None)
         proc = subprocess.Popen(
-            ["/home/user/.local/bin/opencode-mcp-server"],
+            [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -418,7 +419,7 @@ class LiveIntegrationTests(unittest.TestCase):
                         "prompt": f"Remember this exact codeword for our next turn: {codeword}. Reply only with ACK.",
                         "model": "alibaba-token-plan/qwen3.8-flash",
                         "agent": "plan",
-                        "directory": "/home/user/workspace/opencode-mcp",
+                        "directory": os.path.dirname(os.path.abspath(__file__)),
                         "archived": True,
                         "timeout_seconds": 60,
                     },
@@ -439,7 +440,7 @@ class LiveIntegrationTests(unittest.TestCase):
                         "session_id": created_session_id,
                         "model": "alibaba-token-plan/qwen3.8-flash",
                         "agent": "plan",
-                        "directory": "/home/user/workspace/opencode-mcp",
+                        "directory": os.path.dirname(os.path.abspath(__file__)),
                         "timeout_seconds": 60,
                     },
                 },
@@ -466,7 +467,7 @@ class LiveIntegrationTests(unittest.TestCase):
         finally:
             if created_session_id:
                 subprocess.run(
-                    ["/home/user/.opencode/bin/opencode", "session", "delete", created_session_id],
+                    [os.path.expanduser("~/.opencode/bin/opencode"), "session", "delete", created_session_id],
                     capture_output=True,
                     timeout=15,
                 )

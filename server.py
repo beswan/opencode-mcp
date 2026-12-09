@@ -232,7 +232,6 @@ class OpenCodeRunner:
     def resolve_binary(self) -> str:
         candidates = [
             os.environ.get("OPENCODE_BIN", "").strip(),
-            "/home/user/.opencode/bin/opencode",
             os.path.expanduser("~/.opencode/bin/opencode"),
             shutil.which("opencode") or "",
         ]
@@ -246,7 +245,7 @@ class OpenCodeRunner:
 
     def build_env(self) -> dict[str, str]:
         env = os.environ.copy()
-        home = env.get("HOME") or os.path.expanduser("~") or "/home/user"
+        home = env.get("HOME") or os.path.expanduser("~") or "."
         env["HOME"] = home
         extra_bins = [
             os.path.join(home, ".opencode", "bin"),
@@ -264,8 +263,6 @@ class OpenCodeRunner:
         env_dir = os.environ.get("OPENCODE_MCP_DEFAULT_DIR", "").strip()
         if env_dir and os.path.isdir(env_dir):
             return os.path.abspath(env_dir)
-        if os.path.isdir("/home/user"):
-            return "/home/user"
         return os.path.expanduser("~")
 
     def run_cmd(
@@ -2047,7 +2044,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 },
                 "directory": {
                     "type": "string",
-                    "description": "Working directory path for OpenCode (defaults to OPENCODE_MCP_DEFAULT_DIR or /home/user).",
+                    "description": "Working directory path for OpenCode (defaults to OPENCODE_MCP_DEFAULT_DIR or home directory).",
                 },
                 "session_id": {
                     "type": "string",
@@ -2293,7 +2290,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 },
                 "directory": {
                     "type": "string",
-                    "description": "Working directory context (defaults to OPENCODE_MCP_DEFAULT_DIR or /home/user).",
+                    "description": "Working directory context (defaults to OPENCODE_MCP_DEFAULT_DIR or home directory).",
                 },
                 "limit": {
                     "type": "integer",
