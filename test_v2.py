@@ -530,7 +530,10 @@ class AsyncLifecycleAndSecurityTests(IsolatedEnvMixin, unittest.TestCase):
         return self.track_workers(server.ToolHandlers(runner, locks))
 
     def test_sync_handover_to_background_and_wait(self) -> None:
-        self.set_env("OPENCODE_MCP_TEST_HANDOVER_SECONDS", "1")
+        with open(self.policy_path, "r", encoding="utf-8") as fh:
+            t = fh.read()
+        t = t.replace("rpc_handover_seconds = 160", "rpc_handover_seconds = 1")
+        self.write_policy(t)
         h = self._new_handlers()
         try:
             res = h.handle_run(

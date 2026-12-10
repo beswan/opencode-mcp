@@ -1,4 +1,4 @@
-"""MCP tool schemas and validation value sets for opencode-mcp v0.7.0."""
+"""MCP tool schemas and validation value sets for opencode-mcp v0.7.1."""
 
 from __future__ import annotations
 

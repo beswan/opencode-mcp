@@ -1,4 +1,4 @@
-# opencode-mcp v0.7.0 선언형 모델·매니저 점수판·하이브리드 Swarm 통제 정책 파일
+# opencode-mcp v0.7.1 선언형 모델·매니저 점수판·하이브리드 Swarm 통제 정책 파일
 #
 # Artificial Analysis(https://artificialanalysis.ai/)의 업무 종류별 벤치마크(task_scores)와
 # AA-PersonalityBench 성격·소통 지표(personality_scores)를 결합해 역할(role)·성격(style)·프롬프트별로

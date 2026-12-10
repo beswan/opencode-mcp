@@ -1,4 +1,4 @@
-"""Persistent 0600 disk-cached catalog and usage adapters for opencode-mcp v0.7.0."""
+"""Persistent 0600 disk-cached catalog and usage adapters for opencode-mcp v0.7.1."""
 
 from __future__ import annotations
 

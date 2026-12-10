@@ -1,4 +1,4 @@
-"""Failure classification, prompt inference, discount windows, and diversity probability math for opencode-mcp v0.7.0."""
+"""Failure classification, prompt inference, discount windows, and diversity probability math for opencode-mcp v0.7.1."""
 
 from __future__ import annotations
 

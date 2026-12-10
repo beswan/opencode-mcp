@@ -203,15 +203,16 @@ class ServerV70Tests(IsolatedEnvMixin, unittest.TestCase):
         h = server.ToolHandlers(runner, server.SessionLockRegistry())
         self.track_workers(h)
 
-        # Default include_archived=True uses api GET /api/session, filters dir, sorts newest-first
+        # Default include_archived=True merges api GET /api/session + session list, filters dir, sorts newest-first
         listed = h.handle_opencode_sessions(
             {"action": "list", "directory": self.work_dir},
             server.InFlightRequest(1),
         )
         sessions = listed["structured"]["sessions"]
-        self.assertEqual([s["id"] for s in sessions], ["ses_archived_2", "ses_active_1"])
+        self.assertEqual([s["id"] for s in sessions], ["ses_archived_2", "ses_active_1", "ses_cli_only"])
         self.assertTrue(sessions[0]["archived"])
         self.assertFalse(sessions[1]["archived"])
+        self.assertFalse(sessions[2]["archived"])
 
         # include_archived="false" raises strict invalid_args
         with self.assertRaises(server.OpenCodeExecutionError) as ctx_bool:
@@ -442,7 +443,6 @@ class ServerV70CliSmokeTests(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             self.assertEqual(init_resp["result"]["serverInfo"]["version"], version.VERSION)
-            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "v0.7.0")
             tools = list_resp["result"]["tools"]
             self.assertEqual(
                 [t["name"] for t in tools],

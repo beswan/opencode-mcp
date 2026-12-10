@@ -1,8 +1,8 @@
-# opencode-mcp v0.7.0
+# opencode-mcp v0.7.1
 
 로컬 `opencode` CLI(`~/.opencode/bin/opencode`)와 구독 모델(`zai-coding-plan/*`, `alibaba-token-plan/*`, `opencode-go/*`, `deepseek/*`)을 Antigravity의 네이티브 서브에이전트·Swarm 코디네이터 허브처럼 연동하는 무의존성(Stdlib-only) Python MCP 서버입니다.
 
-## 주요 특징 (v0.7.0)
+## 주요 특징 (v0.7.1)
 
 1. **Antigravity Coordinator 허브 통제 파라미터 & 병렬 쓰기 가드**
    - `tier = "auto" | "heavy" | "lightweight"`: 코디네이터가 모델 ID를 외우지 않아도 체급을 직접 지시합니다. 특히 `tier="heavy"`는 다중 에이전트 50% 경량 강제 비율을 코디네이터 재량으로 해제합니다.
@@ -47,7 +47,7 @@
 - **`opencode_run`**: 매니저 직접 모델 지정(`model`) 또는 역할·체급(`tier`)·공급자(`provider`/`exclude_providers`) 기반 라우팅, 병렬 `build` worktree 가드, `diversify` 조건부 출력 다양성 샘플링, 동기/백그라운드 `auto_fallback`, `session_id` 이어받기·`fork`.
 - **`opencode_workers`**: 비동기 워커 관리(`status`, `wait`, `list`, `send` FIFO 대기열, `diff` Git 패치 조회, `cleanup` worktree/브랜치 정리, `interrupt`, `kill`, `compact`/`only_completed` 컨텍스트 절약, `blind` 익명 평가 모드).
 - **`opencode_models`**: 매니저 성능 점수판(활성 최신 모델·체급·AA 업무/성격 점수·`role_leaders`·활성 할인 창), `include_disabled=true` 비활성 모델 조회, `count`·`diversify` 다중 에이전트 코호트 시뮬레이션(`batch_preview`), `refresh_benchmarks=true` 라이브 동기화.
-- **`opencode_sessions`**: 디렉터리별 세션 `list`(`include_archived=true` 기본 지원 + `session list` 폴백), `inspect`(`--sanitize`), `delete` (`sestelegram*` 봇 세션 보호).
+- **`opencode_sessions`**: 디렉터리별 세션 `list`(`include_archived=true` 기본 지원 — 커서 페이지네이션 + `session list` 병합), `inspect`(`--sanitize`), `delete` (`sestelegram*` 봇 세션 보호).
 - **`opencode_health`**: OpenCode CLI/서비스 상태, `routing_policy.toml` 및 `aa_benchmarks.json` 로드 상태, 활성 할인 창, OpenCode Go 실시간 사용량, 실행 중 워커 및 쿨다운 현황.
 
 ## 환경 변수 설정

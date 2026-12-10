@@ -1,4 +1,4 @@
-"""Data models, validation constants, and structured errors for opencode-mcp v0.7.0 policy engine."""
+"""Data models, validation constants, and structured errors for opencode-mcp v0.7.1 policy engine."""
 
 from __future__ import annotations
 

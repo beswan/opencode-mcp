@@ -1,4 +1,4 @@
-"""Unified sync/async OpenCode worker registry, spool lifecycle, locking, and watchdog (v0.7.0)."""
+"""Unified sync/async OpenCode worker registry, spool lifecycle, locking, and watchdog (v0.7.1)."""
 
 from __future__ import annotations
 
@@ -293,8 +293,12 @@ def _track_detached_proc(proc: subprocess.Popen[bytes]) -> None:
 def _release_detached_procs_at_exit() -> None:
     with _DETACHED_LOCK:
         for proc in _DETACHED_PROCS:
-            if proc.poll() is None:
-                proc._child_created = False
+            if proc.poll() is None and hasattr(proc, "_child_created"):
+                try:
+                    # Suppress CPython Popen.__del__ ResourceWarning for intentionally detached workers.
+                    setattr(proc, "_child_created", False)
+                except Exception:
+                    pass
         _DETACHED_PROCS.clear()
 
 

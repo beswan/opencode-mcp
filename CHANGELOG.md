@@ -2,6 +2,15 @@
 
 All notable changes to `opencode-mcp` are documented in this file.
 
+## [v0.7.1] - 2026-12-10
+
+### Fixed
+- **Cursor-Paginated Archived Session Merge (`opencode_sessions(action="list")`)**: Follow `cursor.next` across `/api/session` pages (with wall/page/cycle guards) and merge active sessions from `opencode session list` by `session_id` so active sessions beyond page 1 are never dropped when `include_archived=true`.
+- **Safe Logger Directory Permissions**: `RotatingLogger` now applies `0o700` to the log parent directory only when creating a new directory or when targeting the default `~/.local/state/opencode-mcp` directory, preventing permission changes on pre-existing shared directories.
+- **Strict String Argument Validation**: Reject non-string optional parameters (`provider`, `search`, `role`, `directory`, `group`, `worker_id`, `model`, etc.) cleanly with `code="invalid_args"` instead of raising `Internal error`.
+- **Token Metric Redaction False Positives**: Preserve harmless metric keys like `token_count: 5`, `token_count=12345`, and `token_limit: 8192` in `worker_spool.redact_secrets` while keeping secret tokens and assignments redacted.
+- **Test Hook & Defensive Hygiene**: Removed `OPENCODE_MCP_TEST_HANDOVER_SECONDS` from `server.py` production path (migrated `test_v2.py` to configure `rpc_handover_seconds` via policy), gated live policy file reads in `test_v70_policy.py` behind `OPENCODE_MCP_RUN_LIVE_TESTS=1`, and guarded CPython `_child_created` cleanup in `workers.py`.
+
 ## [v0.7.0] - 2026-12-09
 
 ### Added

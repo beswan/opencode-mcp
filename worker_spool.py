@@ -28,6 +28,13 @@ _KV_SECRET_PATTERN = re.compile(
     r"(\b(?:[A-Za-z_][A-Za-z0-9_.-]*?)?(?:TOKEN(?!S(?:\b|_))|SECRET(?!S(?:\b|_))|API_?KEY|PASSWORD|PASSWD|PRIVATE_?KEY|AUTH_?KEY)[A-Za-z0-9_.-]*[\"']?[ \t]*[:=][ \t]*)"
     r"(?:(\\\")[^\r\n\"]*?\\\"|(\\')[^\r\n']*?\\'|([\"'])(?:\\.|(?!\4)[^\r\n])+?\4|(?:(?!(?:\\[nrt\"']))[^\s\"'&;(){}\[\]<>,])+)"
 )
+_NON_SECRET_TOKEN_KEY_RE = re.compile(
+    r"(?i)(?:^|[._-])tokens?(?:[._-])?(?:count|counts|limit|limits|budget|usage|used|remaining|rate|size|len|length|cost|price|window|ratio|pct|percent|total|input|output|cached?|reasoning|speed|tps|max|min|avg)(?:\b|$)"
+)
+_STRONG_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:secret|password|passwd|api_?key|private_?key|auth_?key)"
+)
+_HARMLESS_SCALAR_RE = re.compile(r"(?i)^(?:\d{1,7}(?:\.\d+)?|true|false|null|none)$")
 
 
 class WorkerExecutionError(OpenCodeExecutionError):
@@ -36,6 +43,27 @@ class WorkerExecutionError(OpenCodeExecutionError):
 
 def _replace_kv_secret(match: re.Match[str]) -> str:
     prefix = match.group(1)
+    key_part = re.sub(r"[\"'\s:=]+$", "", prefix).strip()
+    raw_val = match.group(0)[len(prefix) :].strip()
+    if (
+        raw_val.startswith('\\"') and raw_val.endswith('\\"')
+        or raw_val.startswith("\\'") and raw_val.endswith("\\'")
+    ) and len(raw_val) >= 4:
+        unquoted_val = raw_val[2:-2].strip()
+    elif (
+        len(raw_val) >= 2
+        and raw_val[0] == raw_val[-1]
+        and raw_val[0] in ("'", '"')
+    ):
+        unquoted_val = raw_val[1:-1].strip()
+    else:
+        unquoted_val = raw_val
+
+    if _NON_SECRET_TOKEN_KEY_RE.search(key_part) and not _STRONG_SECRET_KEY_RE.search(key_part):
+        return match.group(0)
+    if not _STRONG_SECRET_KEY_RE.search(key_part) and _HARMLESS_SCALAR_RE.fullmatch(unquoted_val):
+        return match.group(0)
+
     if match.group(2):
         return f'{prefix}\\"[REDACTED]\\"'
     if match.group(3):

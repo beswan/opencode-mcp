@@ -378,7 +378,7 @@ class ExternalizedSlugsAndPolicyConfigTests(IsolatedEnvMixin, unittest.TestCase)
         self.assertEqual(ex_cfg.security.protected_paths, policy.MANDATORY_PROTECTED_PATHS)
 
         live_path = os.path.expanduser("~/.config/opencode-mcp/routing_policy.toml")
-        if os.path.exists(live_path):
+        if os.environ.get("OPENCODE_MCP_RUN_LIVE_TESTS") == "1" and os.path.exists(live_path):
             live_cfg = policy.PolicyStore(path=live_path).get_config()
             self.assertEqual(live_cfg.warnings, ())
             self.assertEqual(live_cfg.defaults.diversity_sampling_mode, "softmax")

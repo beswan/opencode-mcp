@@ -1,4 +1,4 @@
-"""Declarative model & subscription policy engine for opencode-mcp v0.7.0.
+"""Declarative model & subscription policy engine for opencode-mcp v0.7.1.
 
 Separates invariant selection principles (code) from human-editable subscription,
 model capability, Artificial Analysis task/personality benchmarks, manager-discretion

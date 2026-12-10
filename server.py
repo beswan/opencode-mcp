@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight, robust Stdio MCP server (v0.7.0) wrapping the local OpenCode CLI."""
+"""Lightweight, robust Stdio MCP server (v0.7.1) wrapping the local OpenCode CLI."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from typing import Any
 
 # Isolate stdout immediately so nothing except JSON-RPC frames ever touches it.
@@ -115,11 +116,14 @@ class RotatingLogger:
             try:
                 log_dir = os.path.dirname(self._log_path)
                 if log_dir:
+                    dir_existed = os.path.exists(log_dir)
                     os.makedirs(log_dir, mode=0o700, exist_ok=True)
-                    try:
-                        os.chmod(log_dir, 0o700)
-                    except OSError:
-                        pass
+                    default_state_dir = os.path.realpath(os.path.expanduser("~/.local/state/opencode-mcp"))
+                    if (not dir_existed) or (os.path.realpath(log_dir) == default_state_dir):
+                        try:
+                            os.chmod(log_dir, 0o700)
+                        except OSError:
+                            pass
                 if os.path.exists(self._log_path) and os.path.getsize(self._log_path) >= MAX_LOG_BYTES:
                     bak_path = f"{self._log_path}.bak"
                     os.replace(self._log_path, bak_path)
@@ -619,6 +623,15 @@ def _optional_bool_arg(args: dict[str, Any], key: str, default: Any = False) -> 
     return default
 
 
+def _optional_str_arg(args: dict[str, Any], key: str) -> str | None:
+    if key not in args or args[key] is None:
+        return None
+    val = args[key]
+    if not isinstance(val, str):
+        raise OpenCodeExecutionError(f"`{key}` must be a string.", {"code": "invalid_args"})
+    return val
+
+
 def _normalize_str_list_arg(args: dict[str, Any], key: str) -> list[str] | None:
     val = args.get(key)
     if val is None:
@@ -704,7 +717,7 @@ def _compact_worker_summary_lines(w: dict[str, Any]) -> list[str]:
 
 
 class ToolHandlers:
-    """Implements the 5 MCP tools exposed by opencode-mcp v0.7.0."""
+    """Implements the 5 MCP tools exposed by opencode-mcp v0.7.1."""
 
     def __init__(
         self,
@@ -1060,7 +1073,7 @@ class ToolHandlers:
 
         return {
             "prompt": prompt,
-            "requested_model": args.get("model"),
+            "requested_model": _optional_str_arg(args, "model"),
             "agent_explicit": agent_explicit,
             "role": role,
             "style": style,
@@ -1369,8 +1382,6 @@ class ToolHandlers:
             effective_agent, final_prompt, warnings = self._prepare_run_execution(
                 parsed, selection, parallel_build_risk
             )
-            rpc_override_raw = os.environ.get("OPENCODE_MCP_TEST_HANDOVER_SECONDS", "").strip()
-            rpc_override = int(rpc_override_raw) if rpc_override_raw.isdigit() else None
 
             run_in_background = parsed["run_in_background"]
             auto_fallback = parsed["auto_fallback"]
@@ -1468,7 +1479,6 @@ class ToolHandlers:
                     on_rpc_timeout=parsed["on_rpc_timeout"],
                     thinking=parsed["thinking"],
                     in_flight=in_flight,
-                    rpc_handover_override=rpc_override,
                     auto_fallback=bg_fallback_enabled,
                     fallback_selector=fb_selector,
                 )
@@ -1519,8 +1529,9 @@ class ToolHandlers:
         blind = _optional_bool_arg(args, "blind", False)
         compact = _optional_bool_arg(args, "compact", False)
         only_completed = _optional_bool_arg(args, "only_completed", False)
-        group = args.get("group")
-        group_clean = group.strip() if isinstance(group, str) and group.strip() else None
+        group = _optional_str_arg(args, "group")
+        group_clean = group.strip() if group and group.strip() else None
+        worker_id_opt = _optional_str_arg(args, "worker_id")
 
         if action == "list":
             items = self.workers.list_workers(group=group_clean, blind=blind)
@@ -1538,9 +1549,9 @@ class ToolHandlers:
             }
 
         if action == "status":
-            wid = args.get("worker_id")
+            wid = worker_id_opt
             if wid:
-                w = self.workers.get_worker_snapshot(str(wid), blind=blind)
+                w = self.workers.get_worker_snapshot(wid, blind=blind)
                 if compact:
                     lines = _compact_worker_summary_lines(w)
                     w_out = dict(w)
@@ -1585,9 +1596,9 @@ class ToolHandlers:
 
         if action == "wait":
             wids: list[str] = []
-            if args.get("worker_id"):
-                wids.append(str(args["worker_id"]))
-            if args.get("worker_ids"):
+            if worker_id_opt:
+                wids.append(worker_id_opt)
+            if "worker_ids" in args and args["worker_ids"] is not None:
                 raw_ids = args["worker_ids"]
                 if not isinstance(raw_ids, list) or not all(isinstance(x, str) for x in raw_ids):
                     raise OpenCodeExecutionError("`worker_ids` must be an array of strings.", {"code": "invalid_args"})
@@ -1721,13 +1732,13 @@ class ToolHandlers:
         }
 
     def handle_opencode_models(self, args: dict[str, Any], in_flight: InFlightRequest) -> dict[str, Any]:
-        provider_filter = (args.get("provider") or "").strip().lower()
-        search_filter = (args.get("search") or "").strip().lower()
+        provider_filter = (_optional_str_arg(args, "provider") or "").strip().lower()
+        search_filter = (_optional_str_arg(args, "search") or "").strip().lower()
         refresh = _optional_bool_arg(args, "refresh", False)
         refresh_benchmarks = _optional_bool_arg(args, "refresh_benchmarks", False)
         details_flag = _optional_bool_arg(args, "details", False)
-        role = args.get("role")
-        style = args.get("style")
+        role = _optional_str_arg(args, "role")
+        style = _optional_str_arg(args, "style")
         if style is not None:
             if not isinstance(style, str) or style.strip().lower() not in VALID_STYLES:
                 raise OpenCodeExecutionError(
@@ -1875,70 +1886,139 @@ class ToolHandlers:
     def _list_sessions(
         self, work_dir: str, limit: int, include_archived: bool, in_flight: InFlightRequest
     ) -> list[dict[str, Any]]:
-        if include_archived:
-            api_res = self.runner.run_cmd(
-                ["api", "GET", "/api/session"],
+        def _fetch_cli_sessions() -> list[dict[str, Any]]:
+            res = self.runner.run_cmd(
+                ["session", "list", "-n", str(limit), "--format", "json"],
                 cwd=work_dir,
                 timeout_seconds=20,
                 in_flight=in_flight,
             )
-            if api_res["returncode"] == 0 and (api_res["stdout"] or "").strip():
-                try:
-                    payload = json.loads(api_res["stdout"])
-                except json.JSONDecodeError:
-                    payload = None
-                raw_items = (
-                    payload.get("data")
-                    if isinstance(payload, dict)
-                    else (payload if isinstance(payload, list) else None)
+            if res["cancelled"]:
+                raise OpenCodeExecutionError("Session lookup cancelled.", {"code": "cancelled"})
+            if res["returncode"] != 0:
+                raise OpenCodeExecutionError(
+                    f"Failed to list sessions: {(res['stderr'] or res['stdout']).strip()}",
+                    {"code": "session_list_failed"},
                 )
-                if isinstance(raw_items, list) and raw_items:
-                    real_work = os.path.realpath(work_dir)
-                    matched: list[dict[str, Any]] = []
-                    for item in raw_items:
-                        if not isinstance(item, dict):
-                            continue
-                        loc = item.get("location") if isinstance(item.get("location"), dict) else {}
-                        item_dir = loc.get("directory") or item.get("directory") or ""
-                        if isinstance(item_dir, str) and item_dir.strip():
-                            real_item_dir = os.path.realpath(os.path.expanduser(item_dir.strip()))
-                            if real_item_dir != real_work and not real_item_dir.startswith(real_work + os.sep):
-                                continue
-                        entry = dict(item)
-                        if "directory" not in entry and item_dir:
-                            entry["directory"] = str(item_dir)
-                        t_obj = item.get("time") if isinstance(item.get("time"), dict) else {}
-                        entry["archived"] = bool(t_obj.get("archived") or item.get("archived"))
-                        matched.append(entry)
-                    matched.sort(key=_session_sort_key, reverse=True)
-                    return matched[:limit]
+            try:
+                raw_sessions = json.loads(res["stdout"] or "[]")
+            except json.JSONDecodeError as exc:
+                raise OpenCodeExecutionError(f"Invalid JSON from `opencode session list`: {exc}") from exc
 
-        res = self.runner.run_cmd(
-            ["session", "list", "-n", str(limit), "--format", "json"],
-            cwd=work_dir,
-            timeout_seconds=20,
-            in_flight=in_flight,
-        )
-        if res["returncode"] != 0:
-            raise OpenCodeExecutionError(
-                f"Failed to list sessions: {(res['stderr'] or res['stdout']).strip()}",
-                {"code": "session_list_failed"},
+            out: list[dict[str, Any]] = []
+            if isinstance(raw_sessions, list):
+                for item in raw_sessions:
+                    if not isinstance(item, dict):
+                        continue
+                    entry = dict(item)
+                    t_obj = item.get("time") if isinstance(item.get("time"), dict) else {}
+                    entry.setdefault("archived", bool(t_obj.get("archived") or item.get("archived")))
+                    out.append(entry)
+            return out
+
+        if not include_archived:
+            return _fetch_cli_sessions()
+
+        real_work = os.path.realpath(work_dir)
+        api_by_id: dict[str, dict[str, Any]] = {}
+        api_no_id: list[dict[str, Any]] = []
+        api_succeeded = False
+        seen_cursors: set[str] = set()
+        next_path = "/api/session"
+        deadline = time.monotonic() + 15.0
+        max_pages = 50
+
+        for _ in range(max_pages):
+            if in_flight.is_cancelled():
+                raise OpenCodeExecutionError("Session lookup cancelled.", {"code": "cancelled"})
+            rem = deadline - time.monotonic()
+            if rem <= 0.5:
+                break
+            api_res = self.runner.run_cmd(
+                ["api", "GET", next_path],
+                cwd=work_dir,
+                timeout_seconds=max(2, min(10, int(rem))),
+                in_flight=in_flight,
             )
-        try:
-            raw_sessions = json.loads(res["stdout"] or "[]")
-        except json.JSONDecodeError as exc:
-            raise OpenCodeExecutionError(f"Invalid JSON from `opencode session list`: {exc}") from exc
+            if api_res["cancelled"]:
+                raise OpenCodeExecutionError("Session lookup cancelled.", {"code": "cancelled"})
+            if api_res["returncode"] != 0 or not (api_res["stdout"] or "").strip():
+                break
+            try:
+                payload = json.loads(api_res["stdout"])
+            except json.JSONDecodeError:
+                break
 
-        sessions: list[dict[str, Any]] = []
-        if isinstance(raw_sessions, list):
-            for item in raw_sessions:
+            raw_items = (
+                payload.get("data")
+                if isinstance(payload, dict)
+                else (payload if isinstance(payload, list) else None)
+            )
+            if not isinstance(raw_items, list):
+                break
+            api_succeeded = True
+
+            for item in raw_items:
                 if not isinstance(item, dict):
                     continue
+                loc = item.get("location") if isinstance(item.get("location"), dict) else {}
+                item_dir = loc.get("directory") or item.get("directory") or ""
+                if isinstance(item_dir, str) and item_dir.strip():
+                    real_item_dir = os.path.realpath(os.path.expanduser(item_dir.strip()))
+                    if real_item_dir != real_work and not real_item_dir.startswith(real_work + os.sep):
+                        continue
                 entry = dict(item)
+                if "directory" not in entry and item_dir:
+                    entry["directory"] = str(item_dir)
                 t_obj = item.get("time") if isinstance(item.get("time"), dict) else {}
-                entry.setdefault("archived", bool(t_obj.get("archived") or item.get("archived")))
-                sessions.append(entry)
-        return sessions
+                entry["archived"] = bool(t_obj.get("archived") or item.get("archived"))
+                sid = entry.get("id")
+                if isinstance(sid, str) and sid:
+                    api_by_id[sid] = entry
+                else:
+                    api_no_id.append(entry)
+
+            if (len(api_by_id) + len(api_no_id)) >= limit:
+                break
+            cursor_obj = payload.get("cursor") if isinstance(payload, dict) else None
+            next_cursor = cursor_obj.get("next") if isinstance(cursor_obj, dict) else None
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            next_path = f"/api/session?cursor={urllib.parse.quote(next_cursor, safe='')}"
+
+        cli_sessions: list[dict[str, Any]] = []
+        cli_err: OpenCodeExecutionError | None = None
+        try:
+            cli_sessions = _fetch_cli_sessions()
+        except OpenCodeExecutionError as exc:
+            if exc.details.get("code") == "cancelled":
+                raise
+            cli_err = exc
+
+        merged_by_id: dict[str, dict[str, Any]] = {}
+        merged_no_id: list[dict[str, Any]] = []
+        for item in cli_sessions:
+            sid = item.get("id")
+            if isinstance(sid, str) and sid:
+                merged_by_id[sid] = dict(item)
+            else:
+                merged_no_id.append(dict(item))
+        for sid, item in api_by_id.items():
+            if sid in merged_by_id:
+                merged = dict(merged_by_id[sid])
+                merged.update(item)
+                merged_by_id[sid] = merged
+            else:
+                merged_by_id[sid] = dict(item)
+        merged_no_id.extend(api_no_id)
+
+        merged = [*merged_by_id.values(), *merged_no_id]
+        if cli_err is not None and (not api_succeeded or not merged):
+            raise cli_err
+
+        merged.sort(key=_session_sort_key, reverse=True)
+        return merged[:limit]
 
     def handle_opencode_sessions(self, args: dict[str, Any], in_flight: InFlightRequest) -> dict[str, Any]:
         action = args.get("action")
@@ -1950,10 +2030,10 @@ class ToolHandlers:
 
         include_archived = _optional_bool_arg(args, "include_archived", True)
 
-        raw_dir = args.get("directory")
+        raw_dir = _optional_str_arg(args, "directory")
         work_dir = (
             os.path.abspath(os.path.expanduser(raw_dir.strip()))
-            if isinstance(raw_dir, str) and raw_dir.strip()
+            if raw_dir and raw_dir.strip()
             else self.runner.default_directory()
         )
         if not os.path.isdir(work_dir):

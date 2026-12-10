@@ -1,4 +1,4 @@
-"""TOML validation and hot-reloading store for opencode-mcp v0.7.0 routing policy."""
+"""TOML validation and hot-reloading store for opencode-mcp v0.7.1 routing policy."""
 
 from __future__ import annotations
 

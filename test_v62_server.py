@@ -335,7 +335,7 @@ class ServerV62HardeningTests(IsolatedEnvMixin, unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(fresh_dir).st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(os.stat(fresh_file).st_mode), 0o600)
 
-        # 2) Pre-existing overly permissive dir (0755) & file (0644) hardened to 0700 / 0600
+        # 2) Pre-existing overly permissive file (0644) is hardened to 0600 without mutating existing parent dir (0755)
         log_dir = os.path.join(self.tmpdir.name, "logs_perm_test")
         os.makedirs(log_dir, mode=0o755, exist_ok=True)
         os.chmod(log_dir, 0o755)
@@ -348,7 +348,7 @@ class ServerV62HardeningTests(IsolatedEnvMixin, unittest.TestCase):
         logger = server.RotatingLogger()
         logger.log("INFO", "token check Bearer abcdefghijklmnop")
 
-        self.assertEqual(stat.S_IMODE(os.stat(log_dir).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(log_dir).st_mode), 0o755)
         self.assertEqual(stat.S_IMODE(os.stat(log_file).st_mode), 0o600)
         with open(log_file, encoding="utf-8") as fh:
             content = fh.read()
